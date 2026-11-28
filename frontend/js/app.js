@@ -78,6 +78,7 @@ const reactionStates = {};
 const messageIndexes = new Map();
 const reactionQueueAcks = new Map();
 let historyStorageErrorShown = false;
+let legacyHistoryStorageKey = null;
 let activeReplyTarget = null;
 let ws;
 let identityRejected = false;
@@ -149,7 +150,21 @@ async function persistMessageHistory(snapshot) {
   const rawJson = HalonyxHistoryStore.serializeHistory(snapshot.history, snapshot.reactionStates);
   try {
     await HalonyxHistoryStore.persistEncrypted(localStorage, key, rawJson, crypto, getHistoryCryptoKey);
-    if (historyStorageErrorShown) {
+    let legacyCleanupFailed = false;
+    if (snapshot.legacyStorageKey && snapshot.legacyStorageKey !== key) {
+      try { localStorage.removeItem(snapshot.legacyStorageKey); }
+      catch (e) { legacyCleanupFailed = true; console.warn("[MessageHistory] Encrypted copy saved, but old legacy storage could not be removed", e); }
+    }
+    if (legacyCleanupFailed) {
+      historyStorageErrorShown = false;
+      showSnackbar("History was encrypted, but an old plaintext history copy could not be removed.", "error");
+      historyStorageErrorShown = true;
+      clearTimeout(snackTimer);
+      snackTimer = null;
+    } else {
+      if (snapshot.legacyStorageKey === legacyHistoryStorageKey) legacyHistoryStorageKey = null;
+    }
+    if (!legacyCleanupFailed && historyStorageErrorShown) {
       historyStorageErrorShown = false;
       clearTimeout(snackTimer);
       document.getElementById("snackbar")?.classList.remove("active", "error");
@@ -171,7 +186,7 @@ async function persistMessageHistory(snapshot) {
 const historyWriter = HalonyxHistoryStore.createDebouncedWriter(persistMessageHistory, 250);
 
 function saveMessageHistory() {
-  historyWriter.schedule({ key: messageHistoryKey(), history: messageHistory, reactionStates });
+  historyWriter.schedule({ key: messageHistoryKey(), history: messageHistory, reactionStates, legacyStorageKey: legacyHistoryStorageKey });
 }
 
 function flushMessageHistory() { return historyWriter.flush().catch(() => {}); }
@@ -180,8 +195,11 @@ window.addEventListener("pagehide", () => { void flushMessageHistory(); });
 
 async function loadMessageHistoryAsync() {
   const key = messageHistoryKey();
+  legacyHistoryStorageKey = null;
   try {
-    const storedStr = localStorage.getItem(key) || localStorage.getItem("messageHistory");
+    const scopedStored = localStorage.getItem(key);
+    const legacyStored = scopedStored ? null : localStorage.getItem("messageHistory");
+    const storedStr = scopedStored || legacyStored;
     if (!storedStr) return {};
 
     let storedObj;
@@ -192,6 +210,7 @@ async function loadMessageHistoryAsync() {
     }
 
     if (storedObj && (storedObj.v === 1 || storedObj.v === 2) && storedObj.enc && storedObj.iv) {
+      legacyHistoryStorageKey = null;
       const cryptoKey = await getHistoryCryptoKey();
       if (!cryptoKey) throw new Error("History decryption key unavailable");
       const decodeBytes = (value) => storedObj.v === 1
@@ -208,6 +227,7 @@ async function loadMessageHistoryAsync() {
     }
 
     if (storedObj && typeof storedObj === "object") {
+      legacyHistoryStorageKey = scopedStored ? key : "messageHistory";
       const restored = HalonyxHistoryStore.parseHistory(storedObj);
       Object.keys(reactionStates).forEach((chat) => delete reactionStates[chat]);
       Object.assign(reactionStates, restored.reactionStates);
@@ -225,6 +245,7 @@ function loadMessageHistory() {
       messageHistory = loaded;
       messageIndexes.clear();
       migrateLegacyHistory();
+      if (legacyHistoryStorageKey) saveMessageHistory();
       if (currentChatType === "group" ? currentChatGroupId : currentChatUsid) renderMessages();
     })
     .catch((e) => console.error("[MessageHistory] Load error", e));
