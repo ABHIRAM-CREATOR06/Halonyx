@@ -75,7 +75,9 @@ let currentCategory = "all"; // "all" | "direct" | "groups"
 let contacts = [];
 let messageHistory = {};
 const reactionStates = {};
+const messageIndexes = new Map();
 const reactionQueueAcks = new Map();
+let historyStorageErrorShown = false;
 let activeReplyTarget = null;
 let ws;
 let identityRejected = false;
@@ -142,36 +144,39 @@ async function getHistoryCryptoKey() {
   }
 }
 
-async function saveMessageHistoryAsync() {
+async function persistMessageHistory(snapshot) {
   const key = messageHistoryKey();
-  const rawJson = JSON.stringify(messageHistory);
-
+  const rawJson = snapshot();
   try {
-    const cryptoKey = await getHistoryCryptoKey();
-    if (cryptoKey) {
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const encoded = new TextEncoder().encode(rawJson);
-      const ciphertext = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv },
-        cryptoKey,
-        encoded
-      );
-      const hexIv = Array.from(iv).map((b) => b.toString(16).padStart(2, "0")).join("");
-      const hexEnc = Array.from(new Uint8Array(ciphertext)).map((b) => b.toString(16).padStart(2, "0")).join("");
-      const encryptedRecord = JSON.stringify({ v: 1, enc: hexEnc, iv: hexIv });
-      localStorage.setItem(key, encryptedRecord);
-      return;
+    await HalonyxHistoryStore.persistEncrypted(localStorage, key, rawJson, crypto, getHistoryCryptoKey);
+    if (historyStorageErrorShown) {
+      historyStorageErrorShown = false;
+      clearTimeout(snackTimer);
+      document.getElementById("snackbar")?.classList.remove("active", "error");
+      snackTimer = null;
     }
   } catch (e) {
-    console.error("[MessageHistory] Encryption failed, fallback to plain storage", e);
+    const quota = e?.name === "QuotaExceededError" || e?.name === "NS_ERROR_DOM_QUOTA_REACHED";
+    console.error("[MessageHistory] Encrypted save failed", e);
+    showSnackbar(quota
+      ? "History storage is full. Messages and reactions remain in memory and are not saved on this device."
+      : "History encryption or storage failed. Messages and reactions remain in memory and are not saved on this device.", "error");
+    historyStorageErrorShown = true;
+    clearTimeout(snackTimer);
+    snackTimer = null;
+    throw e;
   }
-
-  localStorage.setItem(key, rawJson);
 }
+
+const historyWriter = HalonyxHistoryStore.createDebouncedWriter(persistMessageHistory, 250);
 
 function saveMessageHistory() {
-  saveMessageHistoryAsync().catch((e) => console.error("[MessageHistory] Save error", e));
+  historyWriter.schedule(() => HalonyxHistoryStore.serializeHistory(messageHistory, reactionStates));
 }
+
+function flushMessageHistory() { return historyWriter.flush().catch(() => {}); }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") void flushMessageHistory(); });
+window.addEventListener("pagehide", () => { void flushMessageHistory(); });
 
 async function loadMessageHistoryAsync() {
   const key = messageHistoryKey();
@@ -186,23 +191,27 @@ async function loadMessageHistoryAsync() {
       return {};
     }
 
-    if (storedObj && storedObj.v === 1 && storedObj.enc && storedObj.iv) {
+    if (storedObj && (storedObj.v === 1 || storedObj.v === 2) && storedObj.enc && storedObj.iv) {
       const cryptoKey = await getHistoryCryptoKey();
-      if (cryptoKey) {
-        const ivBytes = new Uint8Array(storedObj.iv.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
-        const encBytes = new Uint8Array(storedObj.enc.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
-        const decryptedBuf = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: ivBytes },
-          cryptoKey,
-          encBytes
-        );
-        const decryptedJson = new TextDecoder().decode(decryptedBuf);
-        return JSON.parse(decryptedJson);
-      }
+      if (!cryptoKey) throw new Error("History decryption key unavailable");
+      const decodeBytes = (value) => storedObj.v === 1
+        ? new Uint8Array(value.match(/.{1,2}/g).map((byte) => parseInt(byte, 16)))
+        : Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+      const ivBytes = decodeBytes(storedObj.iv);
+      const encBytes = decodeBytes(storedObj.enc);
+      const decryptedBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: ivBytes }, cryptoKey, encBytes);
+      storedObj = JSON.parse(new TextDecoder().decode(decryptedBuf));
+      const restored = HalonyxHistoryStore.parseHistory(storedObj);
+      Object.keys(reactionStates).forEach((chat) => delete reactionStates[chat]);
+      Object.assign(reactionStates, restored.reactionStates);
+      return restored.history;
     }
 
     if (storedObj && typeof storedObj === "object") {
-      return storedObj;
+      const restored = HalonyxHistoryStore.parseHistory(storedObj);
+      Object.keys(reactionStates).forEach((chat) => delete reactionStates[chat]);
+      Object.assign(reactionStates, restored.reactionStates);
+      return restored.history;
     }
   } catch (e) {
     console.error("[MessageHistory] Decryption/Load error", e);
@@ -214,6 +223,7 @@ function loadMessageHistory() {
   loadMessageHistoryAsync()
     .then((loaded) => {
       messageHistory = loaded;
+      messageIndexes.clear();
       migrateLegacyHistory();
       if (currentChatType === "group" ? currentChatGroupId : currentChatUsid) renderMessages();
     })
@@ -244,6 +254,24 @@ function migrateLegacyHistory() {
     }
   });
   if (modified) saveMessageHistory();
+}
+
+function messageIndex(chatKey) {
+  if (!messageIndexes.has(chatKey)) messageIndexes.set(chatKey, new Map((messageHistory[chatKey] || []).map((msg) => [msg.id, msg])));
+  return messageIndexes.get(chatKey);
+}
+
+function groupParticipantIds(group) {
+  const normalize = (id) => String(id || '').trim().toLowerCase().replace(/^0x/, '');
+  return new Set([myUsid, ...(group?.members || [])].map(normalize).filter(Boolean));
+}
+
+function chatReactionParticipants(chatKey, msg) {
+  if (msg?.group?.id || String(chatKey).startsWith('grp_')) {
+    const group = window.HalonyxGroups?.getGroup(chatKey, myUsid) || msg?.group;
+    return groupParticipantIds(group);
+  }
+  return new Set([chatKey].filter(Boolean));
 }
 
 function setReplyTarget(msg) {
@@ -428,7 +456,7 @@ function openThread(startMsgId) {
   });
 
   body.innerHTML = html;
-  mountReactionControls(body);
+  mountReactionControls(body, new Map(threadMsgs.map((msg) => [msg.id, msg])));
   panel.classList.remove("hidden");
 
   // Reset thread composer
@@ -869,16 +897,19 @@ async function handleWSMessage(data) {
       let decodedEnvelope;
       try { decodedEnvelope = typeof displayContent === 'string' ? JSON.parse(displayContent) : displayContent; } catch (_) {}
       if (decodedEnvelope && decodedEnvelope.v === 1 && decodedEnvelope.type === 'reaction') {
-        const reactionChat = Object.keys(messageHistory).find((key) => (messageHistory[key] || []).some((m) => m.id === decodedEnvelope.target));
+        if (!HalonyxReactions.validEvent(decodedEnvelope, from)) break;
+        const reactionChat = HalonyxReactions.resolveChat(decodedEnvelope, from, (id) => window.HalonyxGroups?.getGroup(id, myUsid));
         if (!reactionChat) break;
+        const isGroupReaction = typeof decodedEnvelope.groupId === 'string';
         const hist = messageHistory[reactionChat] || [];
+        const target = messageIndex(reactionChat).get(decodedEnvelope.target);
+        if (!HalonyxReactions.targetMatchesChat(target, reactionChat, isGroupReaction ? reactionChat : null)) break;
         const state = reactionStates[reactionChat] || { messageIds: hist.map((m) => m.id), reactions: Object.fromEntries(hist.filter((m) => m.reactions).map((m) => [m.id, m.reactions])) };
         const next = HalonyxReactions.applyReaction(state, decodedEnvelope, from);
         reactionStates[reactionChat] = next;
-        const target = hist.find((m) => m.id === decodedEnvelope.target);
         if (target) target.reactions = next.reactions[target.id] || {};
         saveMessageHistory();
-        if (target && ((currentChatType === 'group' && currentChatGroupId === reactionChat) || (currentChatType === 'direct' && currentChatUsid === reactionChat))) { renderMessages(); if (!document.getElementById('reply-chain-panel')?.classList.contains('hidden')) openThread(activeThreadRootMsg?.id); }
+        if (target) updateReactionRows(target);
         break;
       }
       if (decodedEnvelope && decodedEnvelope.v === 1 && decodedEnvelope.type) break;
@@ -1866,12 +1897,13 @@ function saveMessage(chatUsid, msg) {
   if (!msg.id) msg.id = EnvelopeModule.generateUUID();
   if (!msg.rxTs) msg.rxTs = Date.now();
   messageHistory[chatUsid].push(msg);
+  messageIndex(chatUsid).set(msg.id, msg);
   if (window.HalonyxReactions?.addMessage) {
     const hist = messageHistory[chatUsid];
     const state = reactionStates[chatUsid] || { messageIds: hist.map((m) => m.id), reactions: Object.fromEntries(hist.filter((m) => m.reactions).map((m) => [m.id, m.reactions])) };
-    const next = HalonyxReactions.addMessage(state, msg.id);
+    const next = HalonyxReactions.addMessage(state, msg.id, chatReactionParticipants(chatUsid, msg));
     reactionStates[chatUsid] = next;
-    hist.forEach((m) => { if (next.reactions[m.id]) m.reactions = next.reactions[m.id]; });
+    msg.reactions = next.reactions[msg.id] || msg.reactions || {};
   }
   // Amendment 6: Order messages by local receive time rxTs
   messageHistory[chatUsid].sort((a, b) => (a.rxTs || 0) - (b.rxTs || 0));
@@ -1883,7 +1915,9 @@ async function sendReaction(targetId, emoji) {
   const hist = messageHistory[chatKey] || [];
   const target = hist.find((m) => m.id === targetId);
   if (!target || !ws || ws.readyState !== WebSocket.OPEN) return;
-  const event = EnvelopeModule.createReactionEnvelope(targetId, emoji);
+  const previous = target.reactions?.[myUsid];
+  const event = { ...EnvelopeModule.createReactionEnvelope(targetId, emoji), ts: Math.max(Date.now(), (previous?.ts || 0) + 1) };
+  if (target.group?.id) event.groupId = target.group.id;
   const raw = JSON.stringify(event);
   const recipients = target.group && window.HalonyxGroups
     ? HalonyxGroups.getOtherMembers(HalonyxGroups.getGroup(target.group.id, myUsid) || target.group, myUsid)
@@ -1907,38 +1941,52 @@ async function sendReaction(targetId, emoji) {
     showSnackbar('Reaction could not be sent. Check the secure connection and try again.', 'error');
     return;
   }
-  const state = { messageIds: hist.map((m) => m.id), reactions: Object.fromEntries(hist.filter((m) => m.reactions).map((m) => [m.id, m.reactions])) };
+  const state = reactionStates[chatKey] || { messageIds: hist.map((m) => m.id), reactions: Object.fromEntries(hist.filter((m) => m.reactions).map((m) => [m.id, m.reactions])) };
   const next = HalonyxReactions.applyReaction(state, event, myUsid);
   target.reactions = next.reactions[targetId] || {};
-  saveMessageHistory(); renderMessages();
+  reactionStates[chatKey] = next;
+  saveMessageHistory(); updateReactionRows(target);
 }
 
 function reactionMarkup(msg) {
   return `<div class="reaction-row" data-reactions-for="${escapeAttr(msg.id)}"></div>`;
 }
 
-function mountReactionControls(root) {
+function renderReactionControls(host, msg) {
+  if (!host || !msg) return;
+  host.replaceChildren();
+  const groups = new Map();
+  Object.entries(msg.reactions || {}).forEach(([sender, value]) => {
+    if (!value || value.emoji === null) return;
+    const item = groups.get(value.emoji) || { names: [], own: false };
+    item.names.push(sender === myUsid ? 'You' : getContactName(sender)); item.own ||= sender === myUsid; groups.set(value.emoji, item);
+  });
+  groups.forEach((item, emoji) => {
+    const chip = document.createElement('button'); chip.type = 'button'; chip.className = `reaction-chip${item.own ? ' own' : ''}`;
+    chip.setAttribute('aria-pressed', String(item.own)); chip.setAttribute('aria-label', `${emoji}, ${item.names.join(', ')}`); chip.title = item.names.join(', ');
+    const face = document.createElement('span'); face.textContent = emoji; const count = document.createElement('span'); count.textContent = String(item.names.length); chip.append(face, count);
+    chip.addEventListener('click', () => sendReaction(msg.id, item.own ? null : emoji)); host.append(chip);
+  });
+  const wrap = document.createElement('span'); wrap.className = 'reaction-picker-wrap';
+  const add = document.createElement('button'); add.type = 'button'; add.className = 'reaction-add'; add.setAttribute('aria-label', 'Add reaction'); add.textContent = '☺'; wrap.append(add);
+  const picker = document.createElement('span'); picker.className = 'reaction-picker';
+  HalonyxReactions.ALLOWED_EMOJIS.forEach((emoji) => { const option = document.createElement('button'); option.type = 'button'; option.className = 'reaction-option'; option.setAttribute('aria-label', `React ${emoji}`); option.textContent = emoji; option.addEventListener('click', () => sendReaction(msg.id, emoji)); picker.append(option); });
+  wrap.append(picker); host.append(wrap);
+}
+
+function mountReactionControls(root, messages) {
   if (!root) return;
   root.querySelectorAll('[data-reactions-for]').forEach((host) => {
-    const msg = Object.values(messageHistory).flat().find((m) => m.id === host.dataset.reactionsFor);
-    if (!msg) return;
-    host.replaceChildren();
-    const groups = new Map();
-    Object.entries(msg.reactions || {}).forEach(([sender, value]) => {
-      const item = groups.get(value.emoji) || { names: [], own: false };
-      item.names.push(sender === myUsid ? 'You' : getContactName(sender)); item.own ||= sender === myUsid; groups.set(value.emoji, item);
-    });
-    groups.forEach((item, emoji) => {
-      const chip = document.createElement('button'); chip.type = 'button'; chip.className = `reaction-chip${item.own ? ' own' : ''}`;
-      chip.setAttribute('aria-pressed', String(item.own)); chip.setAttribute('aria-label', `${emoji}, ${item.names.join(', ')}`); chip.title = item.names.join(', ');
-      const face = document.createElement('span'); face.textContent = emoji; const count = document.createElement('span'); count.textContent = String(item.names.length); chip.append(face, count);
-      chip.addEventListener('click', () => sendReaction(msg.id, item.own ? null : emoji)); host.append(chip);
-    });
-    const wrap = document.createElement('span'); wrap.className = 'reaction-picker-wrap';
-    const add = document.createElement('button'); add.type = 'button'; add.className = 'reaction-add'; add.setAttribute('aria-label', 'Add reaction'); add.textContent = '☺'; wrap.append(add);
-    const picker = document.createElement('span'); picker.className = 'reaction-picker';
-    HalonyxReactions.ALLOWED_EMOJIS.forEach((emoji) => { const option = document.createElement('button'); option.type = 'button'; option.className = 'reaction-option'; option.setAttribute('aria-label', `React ${emoji}`); option.textContent = emoji; option.addEventListener('click', () => sendReaction(msg.id, emoji)); picker.append(option); });
-    wrap.append(picker); host.append(wrap);
+    const msg = messages?.get(host.dataset.reactionsFor);
+    if (msg) renderReactionControls(host, msg);
+  });
+}
+
+function updateReactionRows(msg) {
+  const id = `#msg-${CSS.escape(msg.id)}, #thread-item-${CSS.escape(msg.id)}`;
+  document.querySelectorAll(id).forEach((row) => {
+    const host = row.querySelector('[data-reactions-for]');
+    if (host) renderReactionControls(host, msg);
   });
 }
 
@@ -2088,7 +2136,7 @@ function renderMessages() {
   });
 
   container.innerHTML = html;
-  mountReactionControls(container);
+  mountReactionControls(container, new Map(history.map((msg) => [msg.id, msg])));
   container.scrollTop = container.scrollHeight;
 
   activeTorrents.forEach((torrent) => updateFileProgress(torrent));
@@ -2357,6 +2405,7 @@ function hideDialog(id) {
 
 let snackTimer = null;
 function showSnackbar(text, type = "info") {
+  if (historyStorageErrorShown) return;
   const snack = document.getElementById("snackbar");
   const textEl = document.getElementById("snackbar-text");
   const iconEl = document.getElementById("snackbar-icon");
