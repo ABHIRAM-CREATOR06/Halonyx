@@ -189,7 +189,7 @@ function saveMessageHistory() {
   historyWriter.schedule({ key: messageHistoryKey(), history: messageHistory, reactionStates, legacyStorageKey: legacyHistoryStorageKey });
 }
 
-function flushMessageHistory() { return historyWriter.flush().catch(() => {}); }
+function flushMessageHistory() { return historyWriter.flush().then(() => true, () => false); }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") void flushMessageHistory(); });
 window.addEventListener("pagehide", () => { void flushMessageHistory(); });
 
@@ -1168,6 +1168,34 @@ function handleAuthError(reason) {
   }, 3000);
 }
 window.handleAuthError = handleAuthError;
+
+async function logout() {
+  const button = document.getElementById("logout-button");
+  if (identityRejected) return;
+  if (button) button.disabled = true;
+  saveMessageHistory();
+  if (!await flushMessageHistory()) {
+    if (button) button.disabled = false;
+    return;
+  }
+  identityRejected = true;
+  try {
+    localStorage.removeItem("token");
+    localStorage.removeItem("usid");
+  } catch (e) {
+    identityRejected = false;
+    if (button) button.disabled = false;
+    showSnackbar("Could not clear this session from browser storage. You are still signed in.", "error");
+    return;
+  }
+  token = null;
+  myUsid = null;
+  if (ws) {
+    try { ws.close(); } catch (_) {}
+    ws = null;
+  }
+  location.reload();
+}
 
 function switchAuthTab(tab) {
   const createSec = document.getElementById("auth-create-section");
@@ -2855,6 +2883,7 @@ function setupEventListeners() {
       myUsid || "Not registered";
     showProfileCard(event.currentTarget, myUsid);
   });
+  document.getElementById("logout-button").addEventListener("click", logout);
   document.getElementById("active-chat-avatar").addEventListener("click", (event) => {
     showProfileCard(event.currentTarget, currentChatUsid);
   });
