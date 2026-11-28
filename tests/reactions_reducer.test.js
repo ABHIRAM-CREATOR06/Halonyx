@@ -39,6 +39,7 @@ test('malformed, oversized, non-allowlisted and spoofed reactions are ignored', 
   assert.equal(R.applyReaction({}, { ...event, senderId: 'attacker' }, 'alice').pending.length, 0);
   assert.equal(R.applyReaction({}, { ...event, extra: 'x'.repeat(300) }, 'alice').pending.length, 0);
   assert.equal(R.applyReaction({}, { ...event, groupId: '../other' }, 'alice').pending.length, 0);
+  assert.equal(R.validEvent({ ...event, ts: 300101 }, 'alice', 100), false);
 });
 
 test('reaction routes only to authenticated direct chat or a group containing the sender', () => {

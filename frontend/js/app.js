@@ -145,8 +145,8 @@ async function getHistoryCryptoKey() {
 }
 
 async function persistMessageHistory(snapshot) {
-  const key = messageHistoryKey();
-  const rawJson = snapshot();
+  const key = snapshot.key;
+  const rawJson = HalonyxHistoryStore.serializeHistory(snapshot.history, snapshot.reactionStates);
   try {
     await HalonyxHistoryStore.persistEncrypted(localStorage, key, rawJson, crypto, getHistoryCryptoKey);
     if (historyStorageErrorShown) {
@@ -171,7 +171,7 @@ async function persistMessageHistory(snapshot) {
 const historyWriter = HalonyxHistoryStore.createDebouncedWriter(persistMessageHistory, 250);
 
 function saveMessageHistory() {
-  historyWriter.schedule(() => HalonyxHistoryStore.serializeHistory(messageHistory, reactionStates));
+  historyWriter.schedule({ key: messageHistoryKey(), history: messageHistory, reactionStates });
 }
 
 function flushMessageHistory() { return historyWriter.flush().catch(() => {}); }
@@ -849,6 +849,7 @@ async function handleWSMessage(data) {
       // If the server detected an old-format raw USID, it sends back the
       // canonical hashed form so we can silently migrate localStorage.
       if (data.migrateUsid) {
+        await flushMessageHistory();
         myUsid = data.migrateUsid;
         myHashedUsid = myUsid;
         localStorage.setItem("usid", myUsid);
@@ -1132,6 +1133,7 @@ async function saveProfileBio() {
 function handleAuthError(reason) {
   if (identityRejected) return;
   identityRejected = true;
+  void flushMessageHistory();
   localStorage.removeItem("token");
   localStorage.removeItem("usid");
   token = null;
@@ -1184,6 +1186,7 @@ async function connectIdentity() {
     });
     const data = await res.json();
     if (res.ok) {
+      await flushMessageHistory();
       token = data.token;
       myUsid = data.usid;
       localStorage.setItem("token", token);
@@ -1252,6 +1255,7 @@ async function signup() {
     });
     const data = await res.json();
     if (res.ok) {
+      await flushMessageHistory();
       token = data.token;
       myUsid = data.usid;
       localStorage.setItem("token", token);

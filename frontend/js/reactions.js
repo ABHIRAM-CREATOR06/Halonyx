@@ -9,6 +9,7 @@
   const MAX_PENDING_PER_SENDER = 200;
   const MAX_PENDING_TOTAL = 1000;
   const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
   function prune(state, now) {
     const pending = (Array.isArray(state.pending) ? state.pending : [])
@@ -33,7 +34,7 @@
     return { pending: bounded.slice(-MAX_PENDING_TOTAL), reactions };
   }
 
-  function validEvent(event, senderId) {
+  function validEvent(event, senderId, now = Date.now()) {
     if (!event || typeof event !== 'object' || Array.isArray(event) || event.type !== 'reaction' ||
         !TARGET_RE.test(event.target || '') ||
         !(event.emoji === null || (typeof event.emoji === 'string' && ALLOWED_EMOJIS.includes(event.emoji))) ||
@@ -41,7 +42,7 @@
         (event.senderId !== undefined && event.senderId !== senderId) ||
         (event.from !== undefined && event.from !== senderId) ||
         (event.groupId !== undefined && (typeof event.groupId !== 'string' || !/^grp_[a-z0-9]{8,64}$/i.test(event.groupId))) ||
-        (event.ts !== undefined && (!Number.isSafeInteger(event.ts) || event.ts < 0))) return false;
+        (event.ts !== undefined && (!Number.isSafeInteger(event.ts) || event.ts < 0 || event.ts > now + MAX_FUTURE_SKEW_MS))) return false;
     try { return JSON.stringify(event).length <= MAX_EVENT_BYTES; } catch (_) { return false; }
   }
 
