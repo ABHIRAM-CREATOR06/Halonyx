@@ -2198,7 +2198,7 @@ function renderMessages() {
 // ─────────────────────────────────────────
 // BitTorrent
 // ─────────────────────────────────────────
-function handleFileUpload(e) {
+async function handleFileUpload(e) {
   const files = e.target.files;
   if (!files || files.length === 0) return;
 
@@ -2214,6 +2214,20 @@ function handleFileUpload(e) {
     fileArray.length > 1
       ? `${fileArray.length} files (${formatBytes(totalSize)})`
       : `${fileArray[0].name}`;
+
+  try {
+    for (let index = 0; index < fileArray.length; index += 1) {
+      showTransferBar(`Inspecting ${index + 1}/${fileArray.length}`, index / fileArray.length);
+      const matches = await HalonyxFileScan.inspectAndScan(fileArray[index]);
+      if (matches.length) throw new Error(`YARA rule matched: ${matches[0]}`);
+      showTransferBar(`Inspected ${index + 1}/${fileArray.length}`, (index + 1) / fileArray.length);
+    }
+  } catch (error) {
+    hideTransferBar();
+    showSnackbar(`File blocked: ${error.message}`, "error");
+    e.target.value = "";
+    return;
+  }
 
   showSnackbar(`Seeding: ${label}`, "info");
   showTransferBar(`Preparing seed: ${label}`, 0);
@@ -2308,29 +2322,50 @@ function downloadFile(magnetURI, progressId) {
       updateTorrentStats();
     });
 
-    torrent.on("done", () => {
-      setFileStatus(progressId, "100", "Download complete!");
+    torrent.on("done", async () => {
+      setFileStatus(progressId, "100", "Downloaded; inspecting before save...");
       hideTransferBar();
       activeTorrents.delete(magnetURI);
       updateTorrentStats();
-      showSnackbar(`Downloaded: ${torrent.name}`, "success");
 
       const actionContainer = document.getElementById(`fa-${progressId}`);
       if (actionContainer) {
         actionContainer.innerHTML = "";
-        torrent.files.forEach((file) => {
-          file.getBlobURL((err, url) => {
-            if (err) return console.error("[BT] getBlobURL error:", err);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = file.name;
-            a.className = "file-action-btn";
-            a.title = `Save ${file.name}`;
-            a.innerHTML = '<span class="material-icons-outlined">save</span>';
-            actionContainer.appendChild(a);
-          });
-        });
+        let blockedCount = 0;
+        for (const file of torrent.files) {
+          try {
+            const matches = await HalonyxFileScan.inspectAndScan(file);
+            if (matches.length) throw new Error(`YARA rule matched: ${matches[0]}`);
+            const original = await file.blob();
+            const inertBlob = new Blob([original], { type: "application/octet-stream" });
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "file-action-btn";
+            button.title = `Save ${file.name}`;
+            button.setAttribute("aria-label", `Save ${file.name}`);
+            button.innerHTML = '<span class="material-icons-outlined">save</span>';
+            button.addEventListener("click", () => {
+              const url = URL.createObjectURL(inertBlob);
+              const anchor = document.createElement("a");
+              anchor.href = url;
+              anchor.download = file.name;
+              document.body.appendChild(anchor);
+              anchor.click();
+              anchor.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 60000);
+            }, { once: true });
+            actionContainer.appendChild(button);
+          } catch (error) {
+            blockedCount += 1;
+            const blocked = document.createElement("span");
+            blocked.className = "file-status";
+            blocked.textContent = `Blocked: ${error.message}`;
+            actionContainer.appendChild(blocked);
+          }
+        }
+        setFileStatus(progressId, "100", blockedCount ? `${blockedCount} file(s) blocked by inspection` : "Inspection passed; choose Save to download");
       }
+      showSnackbar("Inspection complete; choose Save to download", "success");
     });
 
     torrent.on("error", (err) => {

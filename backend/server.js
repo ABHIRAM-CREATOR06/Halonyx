@@ -19,7 +19,7 @@ app.use((req, res, next) => {
   res.setHeader(
     "Content-Security-Policy",
     "default-src 'self'; " +
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; " +
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; " +
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
     "font-src 'self' https://fonts.gstatic.com; " +
     "img-src 'self' data: blob:; " +
@@ -1255,6 +1255,12 @@ app.use(
 app.use(
   "/assets",
   express.static(path.join(__dirname, "..", "assets"), { etag: false, lastModified: false }),
+);
+
+// Serve only YARA-X's browser runtime assets, not all of node_modules.
+app.use(
+  "/vendor/yara-x",
+  express.static(path.join(__dirname, "..", "node_modules", "@virustotal", "yara-x", "pkg"), { etag: false, lastModified: false }),
 );
 
 app.use(express.static(path.join(__dirname, "..", "frontend"), { etag: false, lastModified: false }));

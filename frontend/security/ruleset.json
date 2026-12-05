@@ -1,0 +1,10 @@
+{
+  "engine": "YARA-X WebAssembly",
+  "source": "https://github.com/advanced-threat-research/Yara-Rules",
+  "commit": "1919562a59f190bda60c982424f6a24c542ee3e0",
+  "license": "Apache-2.0",
+  "ruleCount": 167,
+  "maxImagePixels": 40000000,
+  "updated": "2025-03-18",
+  "limitations": "Pinned community signatures provide best-effort detection, not complete antivirus coverage. Compound archives are scanned as raw bytes and are not expanded for nested-file scanning. Update this snapshot and validate rules before release."
+}

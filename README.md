@@ -227,6 +227,17 @@ Files are never uploaded to the Halonyx server. Instead:
 
 1. Live upload speed, download speed, progress percentage, and seeding ratio are displayed in real time
 
+#### File inspection and safe saving
+
+Halonyx inspects files locally before seeding them or offering them for saving:
+
+1. **Format integrity:** for recognized formats, detected signatures are compared with the filename extension and declared MIME type. SVG is rejected, and PNG, JPEG, GIF, and WebP files must have valid structure and no unexpected trailing bytes. Misleading image double extensions are rejected.
+2. **Image parsing:** raster images are decoded in a DOM-free worker and limited to 40 million pixels. Halonyx does not render file previews.
+3. **Signature scanning:** YARA-X WebAssembly scans file bytes using the 167 rules in the pinned community snapshot. The scanner runs on the sender's and recipient's devices; file contents are not sent to the Halonyx server.
+4. **Safe handling:** files over 64 MiB fail closed because scanning requires the full file in memory. A clean result is best-effort detection, not a guarantee that a file is safe. Compound archives are scanned as raw bytes and are not expanded for nested-file scanning. Halonyx never launches files; the recipient must explicitly choose **Save**, which uses `application/octet-stream`.
+
+The ruleset source, license, commit, and update date are recorded in [`frontend/security/ruleset.json`](frontend/security/ruleset.json). The rules are pinned and do not update automatically.
+
 ```
 Sender Browser                        Recipient Browser
   └── WebTorrent.seed(file)  →  magnet URI (via encrypted WS)

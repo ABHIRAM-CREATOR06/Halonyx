@@ -90,6 +90,15 @@ describe("REST test harness", () => {
     assert.equal(publicRoute.json.error, "Key bundle not found");
   });
 
+  it("serves only the scanner runtime and pinned rules assets", async () => {
+    const wasm = await harness.request("HEAD", "/vendor/yara-x/yara_x_js_bg.wasm");
+    assert.equal(wasm.status, 200);
+    assert.match(wasm.headers.get("content-type"), /application\/wasm/);
+
+    const rules = await harness.request("HEAD", "/security/yara_rules.yar");
+    assert.equal(rules.status, 200);
+  });
+
   it("accepts a JWT issued by the real /signup route and matches the harness token shape", async () => {
     const signup = await harness.request("POST", "/signup", {
       body: { name: "Smoke Signup", email: "smoke-signup@example.test" },
