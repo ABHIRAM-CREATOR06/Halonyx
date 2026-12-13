@@ -32,7 +32,11 @@
 &nbsp;&nbsp;
 <a href="https://github.com/ABHIRAM-CREATOR06/Halonyx-Web">
   <img src="https://img.shields.io/badge/HALONYX--WEB-Explore%20Repository-7C3AED?style=for-the-badge&logo=github&logoColor=white" alt="Halonyx-Web — Explore Repository">
-</a>   
+</a>
+&nbsp;&nbsp;
+<a href="https://github.com/ABHIRAM-CREATOR06/pulse">
+  <img src="https://img.shields.io/badge/Pulse-Explore%20Repository-626262?style=for-the-badge&logo=github&logoColor=white" alt="Pulse — Explore Repository">
+</a>  
 
 
 <sub>More projects by the developer of Halonyx</sub>
