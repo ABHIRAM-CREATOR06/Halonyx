@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { once } = require('node:events');
 const CryptoUtils = require('../../protocol/crypto_utils');
 const X3DH = require('../../protocol/x3dh');
@@ -223,6 +225,59 @@ async function runPipeline(engine) {
   } finally { await harness.close(); }
 }
 
+async function runYara(engine) {
+  const { initSync, Compiler } = await import('@virustotal/yara-x');
+  const yaraPkg = require('@virustotal/yara-x/package.json');
+  const wasmPath = path.join(path.dirname(require.resolve('@virustotal/yara-x/package.json')), 'pkg/yara_x_js_bg.wasm');
+  initSync({ module: new Uint8Array(fs.readFileSync(wasmPath)) });
+  const ruleset = JSON.parse(fs.readFileSync(path.join(__dirname, '../../frontend/security/ruleset.json'), 'utf8'));
+  const source = fs.readFileSync(path.join(__dirname, '../../frontend/security/yara_rules.yar'), 'utf8');
+  const ruleCount = (source.match(/^(?:private |global )?rule /gm) || []).length;
+  if (ruleCount !== ruleset.ruleCount) throw new Error(`YARA rule count ${ruleCount} does not match ruleset.json (${ruleset.ruleCount})`);
+  let compiler = new Compiler();
+  let rules;
+  let scanner;
+  try {
+    compiler.addSource(source);
+    rules = compiler.build();
+    scanner = rules.scanner();
+    scanner.setTimeoutMs(5000);
+    scanner.setMaxMatchesPerPattern(16);
+    compiler.free();
+    compiler = null;
+    const scan = (bytes) => {
+      const result = scanner.scan(bytes);
+      if (!result.valid) throw new Error('YARA scan failed');
+      return result;
+    };
+    const results = [];
+    const parameters = { rules: ruleCount, engine: `YARA-X ${yaraPkg.version}`, timeoutMs: 5000, includesCompile: false };
+    for (const size of [1024, 10240, 102400, 1048576]) {
+      const bytes = new Uint8Array(size);
+      for (let i = 0; i < size; i++) bytes[i] = (i * 31 + 7) & 0xff;
+      if (scan(bytes).matches.length) throw new Error(`Clean ${size}-byte fixture matched a YARA rule`);
+      results.push(await engine({
+        suite: 'yara', id: 'yara.scan.clean', name: `YARA-X clean scan ${size} B`,
+        parameters: { ...parameters, inputBytes: size, expectedMatches: 0 },
+        fn: () => { if (scan(bytes).matches.length) throw new Error('Clean scan matched'); },
+      }));
+    }
+    const eicar = new Uint8Array(Buffer.from(String.raw`X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*`));
+    results.push(await engine({
+      suite: 'yara', id: 'yara.scan.match', name: 'YARA-X EICAR match',
+      parameters: { ...parameters, inputBytes: eicar.byteLength, expectedMatch: 'malw_eicar' },
+      fn: () => {
+        if (!scan(eicar).matches.some((match) => match.identifier === 'malw_eicar')) throw new Error('Expected EICAR match');
+      },
+    }));
+    return results;
+  } finally {
+    scanner?.free();
+    rules?.free();
+    compiler?.free();
+  }
+}
+
 async function runSuite(name, engine, options, database) {
   if (name === 'crypto') return runCrypto(engine);
   if (name === 'envelope') return runEnvelope(engine);
@@ -231,6 +286,7 @@ async function runSuite(name, engine, options, database) {
   if (name === 'sqlite') return require('./sqlite').benchmarkSqlite(engine, database, options);
   if (name === 'websocket') return runWebSocket(engine);
   if (name === 'pipeline') return runPipeline(engine);
+  if (name === 'yara') return runYara(engine);
   if (name === 'cold-start') return require('./cold-start').runColdStart(engine);
   throw new Error(`Unknown benchmark suite: ${name}`);
 }

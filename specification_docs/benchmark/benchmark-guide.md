@@ -1,6 +1,6 @@
 # Halonyx Reproducible Benchmark Suite
 
-The benchmark command measures the repository's cryptographic, envelope, DLP, group fan-out, SQLite, loopback WebSocket, local end-to-end pipeline, and optional cold-start workloads. It reports only values actually measured on the current machine. It does not make claims about production performance.
+The benchmark command measures the repository's cryptographic, envelope, DLP, group fan-out, SQLite, loopback WebSocket, local end-to-end pipeline, YARA-X file scan, and optional cold-start workloads. It reports only values actually measured on the current machine. It does not make claims about production performance.
 
 ## Prerequisites and quick start
 
@@ -41,6 +41,7 @@ Keep this report separate from the warmed `benchmark.md` snapshot. Cold-start me
 | `sqlite` | Indexed reads, insert/update/delete, mailbox enqueue/dequeue/expiry cleanup, concurrent reads and competing inserts | Direct SQL against the actual app/identity/key schema files, on dedicated benchmark databases. It is not an HTTP or full server-path measurement. |
 | `websocket` | Local WebSocket relay forwarding with one and five recipients and payloads of 0, 1, and 10 KiB | Same-process loopback. Completion requires each receiving client to parse the payload and return an acknowledgement. It does not include production authentication or a remote network. |
 | `pipeline` | DLP scan → envelope → Double Ratchet encrypt → loopback WebSocket → recipient decrypt/validate → acknowledgement | Same-process loopback; timing ends after the recipient validates the decrypted envelope. Browser DOM updates, painting, server authentication, and remote network are excluded. This is the only end-to-end workload. |
+| `yara` | Clean scans at 1 KiB, 10 KiB, 100 KiB, and 1 MiB, plus an EICAR match | Scan only. WebAssembly startup and compilation of the pinned rules happen before timing. Same scanner settings as the file worker: 5 s timeout, 16 matches per pattern. Node.js YARA-X, not the browser worker. |
 
 No browser-paint benchmark is included: the repository has no browser performance harness, and a synchronous JavaScript timer would not measure completed paint. High-concurrency backpressure, separate-process and remote WebSocket tests are also outside this version's scope.
 

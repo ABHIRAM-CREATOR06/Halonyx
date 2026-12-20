@@ -51,6 +51,7 @@ test('CLI validates suite and incompatible option combinations', () => {
   assert.equal(parseArgs(['--suite', 'sqlite', '--synchronous', 'normal']).synchronous, 'NORMAL');
   assert.throws(() => parseArgs(['--suite', 'crypto', '--synchronous', 'NORMAL']), /requires the sqlite suite/);
   assert.throws(() => parseArgs(['--synchronous', 'OFF']), /FULL or NORMAL/);
+  assert.deepEqual(parseArgs(['--suite', 'yara']).suites, ['yara']);
   assert.deepEqual(parseArgs(['--suite', 'cold-start']).suites, ['cold-start']);
   assert.throws(() => parseArgs(['--suite', 'crypto,cold-start']), /must be run by itself/);
   assert.equal(parseArgs(['--suite', 'sqlite', '--rows', '0']).rows, 0);
