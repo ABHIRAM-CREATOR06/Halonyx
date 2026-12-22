@@ -308,7 +308,11 @@ class SignalProtocol {
    * @param {Object} msg   the x3dh_init payload received over WS
    */
   async acceptSession(peerUsid, msg) {
-    if (this.sessions.has(peerUsid)) return;
+    // If a session already exists, keep it and report status instead of
+    // silently returning. The caller decides whether to replace.
+    if (this.sessions.has(peerUsid)) {
+      return { status: "existing", peerUsid };
+    }
 
     const theirIdentityPublicBytes  = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
     const theirEphemeralPublicBytes = this.crypto.base64ToBuffer(msg.ephemeralPublic);
@@ -365,6 +369,8 @@ class SignalProtocol {
     await this.idb.saveSession(peerUsid, dr.getState());
 
     console.log(`[Signal] Accepted session from ${peerUsid.substring(0,12)}… (${myOpkPrivate ? '4-DH' : '3-DH fallback'})`);
+
+    return { status: "accepted", peerUsid };
   }
 
   // ── Encrypt / Decrypt ─────────────────────────────────────────────────────
