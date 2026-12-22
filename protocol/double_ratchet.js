@@ -145,22 +145,48 @@ class DoubleRatchet {
     const { header, ciphertext } = message;
     const { dhPublicKeyBytes, iv } = header;
 
-    // Check if this is a new ratchet key from the peer
-    const isDifferentKey = !this.dhPublicKeyBytes ||
-      !this.crypto.constantTimeEquals(dhPublicKeyBytes, this._lastPeerRatchetKey || new Uint8Array(0));
+    // Snapshot all mutable ratchet state before any mutation. AES-GCM
+    // authentication must precede state commitment: if authentication fails,
+    // the original session state must be preserved intact.
+    const snapshot = {
+      rootKey: this.rootKey,
+      sendingChainKey: this.sendingChainKey,
+      receivingChainKey: this.receivingChainKey,
+      dhPublicKeyBytes: this.dhPublicKeyBytes,
+      dhPrivateKey: this.dhPrivateKey,
+      _lastPeerRatchetKey: this._lastPeerRatchetKey,
+      _pendingRemoteKey: this._pendingRemoteKey,
+    };
 
-    if (isDifferentKey) {
-      this._lastPeerRatchetKey = dhPublicKeyBytes;
-      await this._dhRatchetReceive(dhPublicKeyBytes);
+    try {
+      // Check if this is a new ratchet key from the peer
+      const isDifferentKey = !this.dhPublicKeyBytes ||
+        !this.crypto.constantTimeEquals(dhPublicKeyBytes, this._lastPeerRatchetKey || new Uint8Array(0));
+
+      if (isDifferentKey) {
+        this._lastPeerRatchetKey = dhPublicKeyBytes;
+        await this._dhRatchetReceive(dhPublicKeyBytes);
+      }
+
+      if (!this.receivingChainKey) throw new Error('[DR] No receiving chain key');
+
+      const [msgKey, newCK] = await this._kdfChainKey(this.receivingChainKey);
+      this.receivingChainKey = newCK;
+
+      const plaintext = await this.crypto.decrypt(ciphertext, msgKey, iv, additionalData);
+      return new TextDecoder().decode(plaintext);
+    } catch (e) {
+      // Restore pre-decrypt state — unauthenticated ciphertext must not
+      // permanently mutate the receiving session.
+      this.rootKey = snapshot.rootKey;
+      this.sendingChainKey = snapshot.sendingChainKey;
+      this.receivingChainKey = snapshot.receivingChainKey;
+      this.dhPublicKeyBytes = snapshot.dhPublicKeyBytes;
+      this.dhPrivateKey = snapshot.dhPrivateKey;
+      this._lastPeerRatchetKey = snapshot._lastPeerRatchetKey;
+      this._pendingRemoteKey = snapshot._pendingRemoteKey;
+      throw e;
     }
-
-    if (!this.receivingChainKey) throw new Error('[DR] No receiving chain key');
-
-    const [msgKey, newCK] = await this._kdfChainKey(this.receivingChainKey);
-    this.receivingChainKey = newCK;
-
-    const plaintext = await this.crypto.decrypt(ciphertext, msgKey, iv, additionalData);
-    return new TextDecoder().decode(plaintext);
   }
 
   // ── State serialization for IndexedDB ────────────────────────────────────

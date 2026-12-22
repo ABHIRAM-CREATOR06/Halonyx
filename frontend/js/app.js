@@ -914,13 +914,13 @@ async function handleWSMessage(data) {
           displayContent = await signalProtocol.decrypt(from, encrypted);
           console.log(`[E2EE] Decrypted message from ${from.substring(0, 12)}`);
         } catch (e) {
-          console.error("[E2EE] Decryption failed", e);
-          // The peer may have retained a different ratchet after a reload or
-          // an interrupted key exchange. Discard only this peer session and
-          // negotiate a replacement for subsequent messages.
-          await signalProtocol.closeSession(from);
-          void recoverSession(from);
-          displayContent = "[Encrypted message — secure session is refreshing; ask the peer to resend]";
+          console.error("[E2EE] Decryption failed; session preserved, message skipped", e);
+          // Decryption failure (e.g. forged AES-GCM tag, corrupted ciphertext)
+          // must not destroy an established session. The underlying Double
+          // Ratchet restores its pre-decrypt state on authentication failure,
+          // so a subsequent valid message remains decryptable. Skip this
+          // message only; do not close or replace the session.
+          displayContent = "[Encrypted message — could not be decrypted]";
         }
       }
 
