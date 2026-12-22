@@ -676,6 +676,10 @@ function saveContactName(usid, name) {
 // Signal Protocol instance — created once, persists across the session
 const signalProtocol = new SignalProtocol();
 
+// Peers whose X3DH handshake has completed and a valid session exists.
+// These sessions are never overwritten by a stale or duplicate x3dh_init.
+const establishedSessions = new Set();
+
 // Safety Numbers — identity key for verification
 let myIdentityPublicKeyHex = null; // legacy placeholder (unused; safety numbers use SignalProtocol X25519 key)
 let myHashedUsid = null; // SHA-256(myUsid) — cached so we don't recompute
@@ -840,6 +844,11 @@ async function startX3dhSession(peerUsid) {
   return true;
 }
 
+function markSessionEstablished(peerUsid) {
+  outgoingSessionIds.delete(peerUsid);
+  establishedSessions.add(peerUsid);
+}
+
 async function recoverSession(peerUsid) {
   if (sessionRecoveryRequests.has(peerUsid)) {
     return sessionRecoveryRequests.get(peerUsid);
@@ -1002,49 +1011,76 @@ async function handleWSMessage(data) {
     }
     case "x3dh_init": {
       const { from } = data;
-      if (from) {
-        const activeHandshake = pendingX3dhHandshakes.get(from);
-        if (activeHandshake) {
-          await activeHandshake;
+      if (!from) break;
+
+      const activeHandshake = pendingX3dhHandshakes.get(from);
+      if (activeHandshake) {
+        await activeHandshake;
+        break;
+      }
+
+      const localSessionId = outgoingSessionIds.get(from);
+
+      // We already have a valid local session (established handshake, restored
+      // from IndexedDB, or locally initiated). Protect it from stale or
+      // duplicate x3dh_init frames unless we are actively competing in a
+      // simultaneous-initialization tie-break.
+      const hasLocalSession = establishedSessions.has(from) || signalProtocol.hasSession(from);
+      const hasLocalId = typeof localSessionId === "string" && localSessionId.length > 0;
+      const hasRemoteId = typeof data.sessionId === "string" && data.sessionId.length > 0;
+
+      if (hasLocalSession) {
+        if (hasLocalId && hasRemoteId && localSessionId < data.sessionId) {
+          // Won the simultaneous-init tie-break: keep the local session and
+          // ignore the peer's competing init.
+          console.log(`[E2EE] Keeping local X3DH session with ${from.substring(0, 12)} (won tie-break)`);
+          markSessionEstablished(from);
           break;
         }
-
-        const localSessionId = outgoingSessionIds.get(from);
-        // When both users open the chat together, each sends an init. Keep
-        // the lexicographically smaller session ID and make the other peer
-        // become its responder, preventing crossed ratchet states.
-        if (localSessionId && data.sessionId && localSessionId < data.sessionId) {
-          console.log(`[E2EE] Keeping local X3DH session with ${from.substring(0, 12)}`);
+        if (hasLocalId && hasRemoteId) {
+          // Lost the tie-break: replace the local session with the peer's
+          // init so both peers converge on a single session.
+          console.log(`[E2EE] Replacing local X3DH session with ${from.substring(0, 12)} (lost tie-break)`);
+        } else {
+          // No competing remote session ID (missing or malformed): do not
+          // destroy valid local state for a stale or duplicate init.
+          console.log(`[E2EE] Ignoring stale x3dh_init from ${from.substring(0, 12)} (local session preserved)`);
+          markSessionEstablished(from);
           break;
-        }
-
-        const handshake = (async () => {
-          // An init frame means the peer needs fresh key agreement. Replacing a
-          // stale local session lets either browser recover without manual data
-          // clearing when only one side has reloaded or upgraded.
-          if (signalProtocol.hasSession(from)) await signalProtocol.closeSession(from);
-          await signalProtocol.acceptSession(from, data);
-        })();
-        outgoingSessionIds.delete(from);
-        pendingX3dhHandshakes.set(from, handshake);
-
-        try {
-          await handshake;
-          console.log(`[E2EE] Session accepted from ${from.substring(0, 12)}`);
-
-          // Decrypt messages that arrived while the asynchronous X3DH setup ran.
-          const pending = pendingEncryptedMessages.get(from) || [];
-          pendingEncryptedMessages.delete(from);
-          for (const pendingMessage of pending) {
-            await handleWSMessage(pendingMessage);
-          }
-        } catch (e) {
-          console.error("[E2EE] acceptSession failed", e);
-        } finally {
-          pendingX3dhHandshakes.delete(from);
         }
       }
-      break;
+
+      // No usable local session, or we lost the tie-break: accept the peer's
+      // X3DH init to establish (or re-establish) a converged session.
+      const handshake = (async () => {
+        // Only close an existing local session when we are actually going to
+        // replace it with the peer's fresh X3DH init.
+        if (signalProtocol.hasSession(from)) await signalProtocol.closeSession(from);
+        const result = await signalProtocol.acceptSession(from, data);
+        if (result && result.status === "existing") {
+          // acceptSession kept its local session; do not count this as a
+          // replacement, and consider the session established.
+          return;
+        }
+      })();
+      pendingX3dhHandshakes.set(from, handshake);
+
+      try {
+        await handshake;
+        markSessionEstablished(from);
+        console.log(`[E2EE] Session accepted from ${from.substring(0, 12)}`);
+
+        // Decrypt messages that arrived while the asynchronous X3DH setup ran.
+        const pending = pendingEncryptedMessages.get(from) || [];
+        pendingEncryptedMessages.delete(from);
+        for (const pendingMessage of pending) {
+          await handleWSMessage(pendingMessage);
+        }
+      } catch (e) {
+        console.error("[E2EE] acceptSession failed", e);
+      } finally {
+        pendingX3dhHandshakes.delete(from);
+      }
     }
     case "pong":
       // Keepalive acknowledged
