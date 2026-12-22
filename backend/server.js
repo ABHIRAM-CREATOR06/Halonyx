@@ -49,6 +49,20 @@ const identityDbConnection = openDatabase(path.join(DB_DIR, "identity.db"));
 const idDb = identityDbConnection.db;
 const keyDbConnection = openDatabase(path.join(DB_DIR, "keys.db"));
 const keyDb = keyDbConnection.db;
+const keyBundleQueues = new Map();
+
+function serializeKeyBundleAccess(hashedUsid, operation) {
+  const previous = keyBundleQueues.get(hashedUsid) || Promise.resolve();
+  const result = previous.catch(() => {}).then(operation);
+  const settled = result.then(() => {}, () => {});
+  keyBundleQueues.set(hashedUsid, settled);
+  settled.then(() => {
+    if (keyBundleQueues.get(hashedUsid) === settled) {
+      keyBundleQueues.delete(hashedUsid);
+    }
+  });
+  return result;
+}
 
 // Initialize Databases
 function initDb(database, schemaPath) {
@@ -575,17 +589,31 @@ app.post("/keys/upload", authenticate, uploadLimiter, (req, res) => {
   // hashedUsid comes from the verified JWT
   const hashed = req.user.hashedUsid;
   const now = Date.now();
-
-  keyDb.run(
-    "INSERT INTO key_bundles (hashed_usid, bundle, updated_at) VALUES (?, ?, ?)" +
-    " ON CONFLICT(hashed_usid) DO UPDATE SET bundle=excluded.bundle, updated_at=excluded.updated_at",
-    [hashed, JSON.stringify(bundle), now],
-    (err) => {
-      if (err)
-        return res.status(500).json({ error: "Failed to store key bundle" });
-      res.json({ message: "Key bundle stored" });
-    },
-  );
+  serializeKeyBundleAccess(hashed, () => new Promise((resolve, reject) => {
+    keyDb.get("SELECT bundle FROM key_bundles WHERE hashed_usid = ?", [hashed], (readErr, row) => {
+      if (readErr) return reject(readErr);
+      try {
+        const nextBundle = { ...bundle };
+        if (row) {
+          const existingBundle = JSON.parse(row.bundle);
+          if (existingBundle.identityKey === bundle.identityKey && Array.isArray(existingBundle.preKeys)) {
+            nextBundle.preKeys = existingBundle.preKeys;
+          }
+        }
+        keyDb.run(
+          "INSERT INTO key_bundles (hashed_usid, bundle, updated_at) VALUES (?, ?, ?)" +
+          " ON CONFLICT(hashed_usid) DO UPDATE SET bundle=excluded.bundle, updated_at=excluded.updated_at",
+          [hashed, JSON.stringify(nextBundle), now],
+          (err) => err ? reject(err) : resolve(),
+        );
+      } catch (parseErr) {
+        reject(parseErr);
+      }
+    });
+  })).then(() => res.json({ message: "Key bundle stored" })).catch((err) => {
+    console.error("[Keys] Failed to store key bundle:", err.message);
+    res.status(500).json({ error: "Failed to store key bundle" });
+  });
 });
 
 // POST /keys/replenish — append one-time pre-keys to the user's bundle
@@ -594,24 +622,28 @@ app.post("/keys/replenish", authenticate, uploadLimiter, (req, res) => {
   if (!preKeys || !Array.isArray(preKeys)) return res.status(400).json({ error: "Missing preKeys array" });
 
   const hashed = req.user.hashedUsid;
-
-  keyDb.get("SELECT bundle FROM key_bundles WHERE hashed_usid = ?", [hashed], (err, row) => {
-    if (err || !row) return res.status(404).json({ error: "Key bundle not found" });
-    try {
-      const bundle = JSON.parse(row.bundle);
-      bundle.preKeys = (bundle.preKeys || []).concat(preKeys);
-      const now = Date.now();
-
-      keyDb.run("UPDATE key_bundles SET bundle = ?, updated_at = ? WHERE hashed_usid = ?",
-        [JSON.stringify(bundle), now, hashed],
-        (updateErr) => {
-          if (updateErr) return res.status(500).json({ error: "Failed to update key bundle" });
-          res.json({ message: "Pre-keys replenished", count: bundle.preKeys.length });
-        }
-      );
-    } catch (e) {
-      res.status(500).json({ error: "Failed to parse key bundle" });
-    }
+  serializeKeyBundleAccess(hashed, () => new Promise((resolve, reject) => {
+    keyDb.get("SELECT bundle FROM key_bundles WHERE hashed_usid = ?", [hashed], (err, row) => {
+      if (err) return reject(err);
+      if (!row) return resolve({ missing: true });
+      try {
+        const bundle = JSON.parse(row.bundle);
+        bundle.preKeys = (bundle.preKeys || []).concat(preKeys);
+        const now = Date.now();
+        keyDb.run("UPDATE key_bundles SET bundle = ?, updated_at = ? WHERE hashed_usid = ?",
+          [JSON.stringify(bundle), now, hashed],
+          (updateErr) => updateErr ? reject(updateErr) : resolve({ count: bundle.preKeys.length }),
+        );
+      } catch (parseErr) {
+        reject(parseErr);
+      }
+    });
+  })).then((result) => {
+    if (result.missing) return res.status(404).json({ error: "Key bundle not found" });
+    res.json({ message: "Pre-keys replenished", count: result.count });
+  }).catch((err) => {
+    console.error("[Keys] Failed to update key bundle:", err.message);
+    res.status(500).json({ error: "Failed to update key bundle" });
   });
 });
 
@@ -620,33 +652,41 @@ app.get("/keys/:hashedUsid", (req, res) => {
   const rawParam = req.params.hashedUsid || "";
   const clean = rawParam.trim().toLowerCase().replace(/^0x/, "");
   const candidates = [...new Set([clean, hashUSID(clean)])];
-
-  keyDb.get(
-    "SELECT bundle, hashed_usid FROM key_bundles WHERE hashed_usid IN (?, ?)",
-    candidates,
-    (err, row) => {
-      if (err || !row)
-        return res.status(404).json({ error: "Key bundle not found" });
-      try {
-        const bundle = JSON.parse(row.bundle);
-        let opk = null;
-        if (Array.isArray(bundle.preKeys) && bundle.preKeys.length > 0) {
-          opk = bundle.preKeys.shift();
-          const now = Date.now();
-          keyDb.run(
-            "UPDATE key_bundles SET bundle = ?, updated_at = ? WHERE hashed_usid = ?",
-            [JSON.stringify(bundle), now, row.hashed_usid],
-            (updateErr) => {
-              if (updateErr) console.error("[Keys] Failed to consume OPK:", updateErr);
-            }
-          );
+  serializeKeyBundleAccess(clean, () => new Promise((resolve, reject) => {
+    keyDb.get(
+      "SELECT bundle, hashed_usid FROM key_bundles WHERE hashed_usid IN (?, ?)",
+      candidates,
+      (err, row) => {
+        if (err) return reject(err);
+        if (!row) return resolve({ missing: true });
+        try {
+          const bundle = JSON.parse(row.bundle);
+          let opk = null;
+          if (Array.isArray(bundle.preKeys) && bundle.preKeys.length > 0) {
+            opk = bundle.preKeys.shift();
+            const now = Date.now();
+            return keyDb.run(
+              "UPDATE key_bundles SET bundle = ?, updated_at = ? WHERE hashed_usid = ?",
+              [JSON.stringify(bundle), now, row.hashed_usid],
+              (updateErr) => {
+                if (updateErr) return reject(updateErr);
+                resolve({ bundle, opk });
+              }
+            );
+          }
+          resolve({ bundle, opk });
+        } catch (parseErr) {
+          reject(parseErr);
         }
-        res.json({ bundle, opk });
-      } catch (e) {
-        res.status(500).json({ error: "Failed to parse key bundle" });
-      }
-    },
-  );
+      },
+    );
+  })).then((result) => {
+    if (result.missing) return res.status(404).json({ error: "Key bundle not found" });
+    res.json(result);
+  }).catch((err) => {
+    console.error("[Keys] Failed to fetch key bundle:", err.message);
+    res.status(500).json({ error: "Failed to fetch key bundle" });
+  });
 });
 
 // ── Safety Number / Identity Verification Endpoints ─────────────────────────

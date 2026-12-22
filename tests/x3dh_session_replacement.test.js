@@ -53,6 +53,7 @@ async function makePeerPair() {
   alice.userId = "alice";
   alice.token = "token-alice";
   alice._ready = true;
+  alice.replenishPreKeysIfNecessary = async () => {};
 
   const bob = Object.create(SignalProtocol.prototype);
   bob.crypto = cryptoUtils;
@@ -64,6 +65,7 @@ async function makePeerPair() {
   bob.userId = "bob";
   bob.token = "token-bob";
   bob._ready = true;
+  bob.replenishPreKeysIfNecessary = async () => {};
 
   return { alice, bob, cryptoUtils, x3dh };
 }
@@ -172,6 +174,7 @@ test("acceptSession creates a session when none exists and both peers converge",
 
   assert.equal(result.status, "accepted");
   assert.ok(bob.sessions.has("alice"), "Bob should have a session with Alice");
+  assert.equal(bob.isAwaitingFirstMessage("alice"), true);
   assert.equal(alice.sessions.has("bob"), false, "Alice should not auto-gain a session");
 
   alice.sessions.set("bob", drAlice);
@@ -179,10 +182,67 @@ test("acceptSession creates a session when none exists and both peers converge",
 
   const encrypted = await drAlice.encrypt("hello Bob");
   const bobDr = bob.sessions.get("alice");
+  assert.equal(await bobDr.decrypt(encrypted), "hello Bob");
+  assert.equal(bob.isAwaitingFirstMessage("alice"), false);
   // Bob's responder ratchet lazily completes its first send-ratchet on first encrypt.
   const bobReply = await bobDr.encrypt("hello Alice");
   const aliceDecrypt = await drAlice.decrypt(bobReply);
   assert.equal(aliceDecrypt, "hello Alice");
+});
+
+test("acceptSession rejects an unavailable OPK instead of deriving a mismatched 3-DH session", async (t) => {
+  if (!(await supportsX25519())) return t.skip("Node WebCrypto in this environment does not support X25519");
+
+  const { alice, bob } = await makePeerPair();
+  const initMsg = await makeX3dhInitMsg(alice, bob);
+  initMsg.opkId = 1234;
+
+  await assert.rejects(
+    () => bob.acceptSession("alice", initMsg),
+    /One-time pre-key unavailable/,
+  );
+  assert.equal(bob.sessions.has("alice"), false, "No session should be created from mismatched DH inputs");
+});
+
+test("concurrent pre-key replenishment calls share one generation and upload", async () => {
+  const protocol = Object.create(SignalProtocol.prototype);
+  let generateCount = 0;
+  let uploadCount = 0;
+  let savedState = null;
+  protocol.userId = "alice";
+  protocol.token = "test-token";
+  protocol.idb = {
+    loadOpkState: async () => ({ count: 0, keys: [], lastKeyId: 0 }),
+    saveOpkState: async (state) => { savedState = state; },
+  };
+  protocol._validateOpkState = () => {};
+  protocol.crypto = {
+    generateDhKeyPair: async () => {
+      generateCount++;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return { publicKeyBytes: new Uint8Array(32), privateKey: {} };
+    },
+    bufferToBase64: () => "synthetic-public-key",
+  };
+
+  const originalFetch = global.fetch;
+  global.fetch = async () => {
+    uploadCount++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return { ok: true, status: 200 };
+  };
+  try {
+    await Promise.all([
+      protocol.replenishPreKeysIfNecessary(),
+      protocol.replenishPreKeysIfNecessary(),
+    ]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.equal(generateCount, 100);
+  assert.equal(uploadCount, 1);
+  assert.equal(savedState.count, 100);
 });
 
 test("acceptSession retains an existing session and returns existing status", async (t) => {
@@ -303,6 +363,35 @@ test("acceptSession derives identical shared secrets for initiator and responder
 
   assert.equal(initial.usedOpk, true);
   assert.deepEqual(initial.sharedSecret, response.sharedSecret);
+});
+
+test("SignalProtocol completes a full first-message round trip with an OPK", async (t) => {
+  if (!(await supportsX25519())) return t.skip("Node WebCrypto in this environment does not support X25519");
+
+  const { alice, bob, cryptoUtils } = await makePeerPair();
+  const bobOpk = await cryptoUtils.generateDhKeyPair();
+  let bobOpkState = { count: 1, lastKeyId: 1, keys: [{ id: 1, privateKey: bobOpk.privateKey }] };
+  bob.idb.loadOpkState = async () => bobOpkState;
+  bob.idb.saveOpkState = async (state) => { bobOpkState = state; };
+  alice._fetchPeerBundle = async () => ({
+    identityPublicBytes: bob.identity.identityPublicBytes,
+    signingPublicBytes: bob.identity.signingPublicBytes,
+    signedPreKeyPublicBytes: bob.identity.signedPreKeyPublicBytes,
+    signedPreKeySignature: bob.identity.signedPreKeySignature,
+    opk: {
+      id: 1,
+      publicKey: cryptoUtils.bufferToBase64(bobOpk.publicKeyBytes),
+    },
+  });
+
+  const initMessage = await alice.openSession("bob");
+  assert.equal(initMessage.opkId, 1);
+  const accepted = await bob.acceptSession("alice", initMessage);
+  assert.equal(accepted.status, "accepted");
+
+  const encrypted = await alice.encrypt("bob", "first message");
+  assert.equal(await bob.decrypt("alice", encrypted), "first message");
+  assert.equal(bob.isAwaitingFirstMessage("alice"), false);
 });
 
 test("simultaneous initialization tie-break: lexicographically smaller ID keeps its session", async () => {
