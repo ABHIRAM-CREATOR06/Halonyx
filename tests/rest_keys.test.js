@@ -95,6 +95,32 @@ test("REST key-management routes", async (t) => {
     assert.deepEqual(JSON.parse(row.bundle), bundle);
   });
 
+  await t.test("POST /keys/upload preserves available OPKs for the same identity", async () => {
+    const existing = {
+      identityKey: "alice-preserve-opk-key",
+      preKeys: [{ id: 7, key: "available-opk" }],
+    };
+    await h.sql.run(
+      h.keyDb,
+      "INSERT INTO key_bundles (hashed_usid, bundle, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(hashed_usid) DO UPDATE SET bundle = excluded.bundle, updated_at = excluded.updated_at",
+      [alice.hashedUsid, JSON.stringify(existing), Date.now()],
+    );
+
+    const res = await h.request("POST", "/keys/upload", {
+      token: alice.token,
+      body: { bundle: { identityKey: existing.identityKey } },
+    });
+    assert.equal(res.status, 200);
+
+    const row = await h.sql.get(
+      h.keyDb,
+      "SELECT bundle FROM key_bundles WHERE hashed_usid = ?",
+      [alice.hashedUsid],
+    );
+    assert.deepEqual(JSON.parse(row.bundle).preKeys, existing.preKeys);
+  });
+
   await t.test("POST /keys/replenish requires authentication", async () => {
     const res = await h.request("POST", "/keys/replenish", {
       body: { preKeys: [] },
@@ -171,6 +197,38 @@ test("REST key-management routes", async (t) => {
       ...initial.preKeys,
       ...additions,
     ]);
+  });
+
+  await t.test("concurrent pre-key replenishments preserve both batches", async () => {
+    const initial = { identityKey: "alice-updated-key", preKeys: [] };
+    await h.sql.run(
+      h.keyDb,
+      "UPDATE key_bundles SET bundle = ? WHERE hashed_usid = ?",
+      [JSON.stringify(initial), alice.hashedUsid],
+    );
+
+    const [first, second] = await Promise.all([
+      h.request("POST", "/keys/replenish", {
+        token: alice.token,
+        body: { preKeys: [{ id: 21, key: "batch-one" }] },
+      }),
+      h.request("POST", "/keys/replenish", {
+        token: alice.token,
+        body: { preKeys: [{ id: 22, key: "batch-two" }] },
+      }),
+    ]);
+
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const row = await h.sql.get(
+      h.keyDb,
+      "SELECT bundle FROM key_bundles WHERE hashed_usid = ?",
+      [alice.hashedUsid],
+    );
+    assert.deepEqual(
+      JSON.parse(row.bundle).preKeys.map((entry) => entry.id).sort(),
+      [21, 22],
+    );
   });
 
   await t.test("GET /keys/:hashedUsid is publicly accessible", async () => {
@@ -274,6 +332,31 @@ test("REST key-management routes", async (t) => {
 
       return JSON.parse(row.bundle).preKeys.length === 1;
     }, { description: "OPK consumption to persist in database" });
+  });
+
+  await t.test("concurrent key fetches receive distinct one-time pre-keys", async () => {
+    const bundle = {
+      identityKey: "opk-concurrent-identity",
+      preKeys: [
+        { id: 11, key: "one-time-key-11" },
+        { id: 12, key: "one-time-key-12" },
+      ],
+    };
+    await h.sql.run(
+      h.keyDb,
+      "INSERT INTO key_bundles (hashed_usid, bundle, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(hashed_usid) DO UPDATE SET bundle = excluded.bundle, updated_at = excluded.updated_at",
+      [bob.hashedUsid, JSON.stringify(bundle), Date.now()],
+    );
+
+    const [first, second] = await Promise.all([
+      h.request("GET", `/keys/${bob.hashedUsid}`),
+      h.request("GET", `/keys/${bob.hashedUsid}`),
+    ]);
+
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.deepEqual(new Set([first.json.opk.id, second.json.opk.id]), new Set([11, 12]));
   });
 
   await t.test("key upload and replenish share the rate limit", async () => {

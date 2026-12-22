@@ -87,6 +87,7 @@ let activeProfileData = null;
 // encrypted message until its preceding X3DH handshake has finished.
 const pendingEncryptedMessages = new Map();
 const pendingX3dhHandshakes = new Map();
+const pendingManualSessionResets = new Set();
 const sessionRecoveryRequests = new Map();
 const outgoingSessionIds = new Map();
 
@@ -844,8 +845,50 @@ async function startX3dhSession(peerUsid) {
   return true;
 }
 
+async function resetSecureSession(peerUsid = currentChatUsid) {
+  if (!peerUsid || currentChatType !== "direct" || !signalProtocol) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    showSnackbar("Connect before resetting the secure session", "warn");
+    return;
+  }
+
+  if (signalProtocol.hasSession(peerUsid)) {
+    if (!window.confirm("Clear this local secure session? The other person must clear theirs too before either of you starts a new session.")) return;
+    try {
+      await signalProtocol.closeSession(peerUsid);
+      establishedSessions.delete(peerUsid);
+      outgoingSessionIds.delete(peerUsid);
+      pendingManualSessionResets.add(peerUsid);
+      showSnackbar("Local session cleared. Ask the other person to clear theirs; then either person can start a new session.", "info");
+    } catch (error) {
+      console.error("[E2EE] Secure session reset failed", error);
+      showSnackbar("Could not clear the secure session", "error");
+    }
+    return;
+  }
+
+  if (!pendingManualSessionResets.has(peerUsid)) {
+    showSnackbar("There is no local session to clear", "info");
+    return;
+  }
+  pendingManualSessionResets.delete(peerUsid);
+  try {
+    if (await startX3dhSession(peerUsid)) {
+      showSnackbar("New secure session started", "info");
+    } else {
+      pendingManualSessionResets.add(peerUsid);
+      showSnackbar("Could not start a new secure session. Check the connection and try again.", "error");
+    }
+  } catch (error) {
+    pendingManualSessionResets.add(peerUsid);
+    console.error("[E2EE] Secure session start after reset failed", error);
+    showSnackbar("Could not start a new secure session", "error");
+  }
+}
+
 function markSessionEstablished(peerUsid) {
   outgoingSessionIds.delete(peerUsid);
+  pendingManualSessionResets.delete(peerUsid);
   establishedSessions.add(peerUsid);
 }
 
@@ -921,6 +964,9 @@ async function handleWSMessage(data) {
           // so a subsequent valid message remains decryptable. Skip this
           // message only; do not close or replace the session.
           displayContent = "[Encrypted message — could not be decrypted]";
+          if (signalProtocol.isAwaitingFirstMessage(from)) {
+            showSnackbar("This secure session may be out of sync. Both people can reset it from the chat header.", "error");
+          }
         }
       }
 
@@ -2810,6 +2856,7 @@ function setupEventListeners() {
     .addEventListener("keypress", (e) => e.key === "Enter" && signup());
 
   document.getElementById("send-btn").addEventListener("click", () => sendMessage());
+  document.getElementById("reset-secure-session-btn")?.addEventListener("click", () => resetSecureSession());
   document.getElementById("message-input").addEventListener("keypress", (e) => {
     if (e.key === "Enter" && !e.shiftKey) sendMessage();
   });
