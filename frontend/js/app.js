@@ -677,7 +677,7 @@ function saveContactName(usid, name) {
 const signalProtocol = new SignalProtocol();
 
 // Safety Numbers — identity key for verification
-let myIdentityPublicKeyHex = null; // our P-256 public key hex, populated after init
+let myIdentityPublicKeyHex = null; // legacy placeholder (unused; safety numbers use SignalProtocol X25519 key)
 let myHashedUsid = null; // SHA-256(myUsid) — cached so we don't recompute
 let currentSafetyNumber = null; // safety number for the currently open chat
 
@@ -2562,127 +2562,45 @@ async function sha256hex(str) {
 }
 
 /**
- * Generate or load the local P-256 identity key pair for safety numbers.
- * Public key hex stored in localStorage (public data — safe).
- * Private key kept as non-exportable CryptoKey in memory only.
- * Also pre-computes and caches myHashedUsid.
+ * Cache myHashedUsid for local UI use.
+ * Safety numbers use the active SignalProtocol X25519 identity key
+ * (persisted in IndexedDB) rather than a separate throwaway P-256 key.
  */
 async function generateOrLoadIdentityKeyPair() {
-  // Cache the hashed form of our own USID for use in computeSafetyNumber
-  // myUsid is already the hashed USID (sha256 of raw) — no need to re-hash
   if (myUsid && !myHashedUsid) {
     myHashedUsid = myUsid;
-    console.log(
-      "[SafetyNum] myHashedUsid cached:",
-      myHashedUsid.substring(0, 12) + "...",
-    );
-  }
-
-  const stored = localStorage.getItem("sn_identity_pub");
-  if (stored) {
-    myIdentityPublicKeyHex = stored;
-    console.log("[SafetyNum] Loaded existing identity public key");
-    return;
-  }
-
-  try {
-    const keyPair = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      ["deriveKey", "deriveBits"],
-    );
-
-    const rawPub = await crypto.subtle.exportKey("raw", keyPair.publicKey);
-    const pubHex = Array.from(new Uint8Array(rawPub))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-
-    myIdentityPublicKeyHex = pubHex;
-    localStorage.setItem("sn_identity_pub", pubHex);
-    console.log("[SafetyNum] Generated new identity key pair");
-  } catch (e) {
-    console.error("[SafetyNum] Key generation failed:", e);
   }
 }
 
 /**
- * Push our identity public key to the server so peers can fetch it.
+ * Legacy no-op: X25519 identity keys are uploaded via signalProtocol._uploadPublicBundle().
  */
 async function uploadIdentityPublicKey() {
-  if (!myIdentityPublicKeyHex || !token) return;
-  try {
-    await authFetch("/update-pubkey", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ publicKey: myIdentityPublicKeyHex }),
-    });
-    console.log("[SafetyNum] Identity public key uploaded");
-  } catch (e) {
-    console.warn("[SafetyNum] Failed to upload public key:", e);
-  }
+  return;
 }
 
 /**
- * Compute a 60-digit safety number.
- *
- * ROOT CAUSE FIX:
- *   - myUsid   is the RAW hex USID (e.g. "0xabc123...")  stored in localStorage
- *   - peerUsid is the HASHED usid   (SHA-256 of their raw USID) stored in contacts
- *   These are different formats of the same concept, so a naive string compare
- *   produces different sort orders on each side → different safety numbers.
- *
- * FIX: Hash BOTH USIDs with SHA-256 before comparing/concatenating.
- *   Alice: sha256(aliceRawUsid) vs sha256(bobHashedUsid)  ← sha256(sha256(bobRaw))
- *   Bob:   sha256(bobRawUsid)   vs sha256(aliceHashedUsid) ← sha256(sha256(aliceRaw))
- *
- *   Wait — that still differs. The real fix is:
- *   We pass myHashedUsid (already sha256'd once, matches what's in other users'
- *   contacts lists) and peerUsid (already a sha256 hash from the contacts list).
- *   Both are now the SAME format: sha256(rawUsid).
- *   Sort lexicographically → concatenate → sha256 → format.
+ * Compute the canonical 60-digit Safety Number using SignalProtocol's
+ * X25519 identity-key derivation (12 groups of 5 digits across 4 rows).
  */
-async function computeSafetyNumber(
-  myHashed,
-  myPubKeyHex,
-  peerHashed,
-  peerPubKeyHex,
-) {
-  // Both inputs are now sha256(rawUsid) — same format, safe to compare
-  const [firstHashed, firstKey, secondHashed, secondKey] =
-    myHashed < peerHashed
-      ? [myHashed, myPubKeyHex, peerHashed, peerPubKeyHex]
-      : [peerHashed, peerPubKeyHex, myHashed, myPubKeyHex];
-
-  const combined = firstHashed + firstKey + secondHashed + secondKey;
-  const hashBuf = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(combined),
-  );
-  return formatSafetyNumber(new Uint8Array(hashBuf));
-}
-
-/**
- * Format 32 hash bytes as 12 groups of 5 digits across 4 rows (Signal standard).
- */
-function formatSafetyNumber(hashBytes) {
-  const groups = [];
-  for (let i = 0; i < 30; i += 5) {
-    const chunk =
-      hashBytes[i] * 0x100000000 +
-      hashBytes[i + 1] * 0x1000000 +
-      hashBytes[i + 2] * 0x10000 +
-      hashBytes[i + 3] * 0x100 +
-      hashBytes[i + 4];
-    groups.push(String(chunk % 100000).padStart(5, "0"));
+async function computeSafetyNumber(peerUsid, peerIdentityPublicBytes = null) {
+  if (!signalProtocol?.identity?.identityPublicBytes) {
+    throw new Error("Encryption identity is not initialized");
   }
-  return [
-    groups.slice(0, 3).join(" "),
-    groups.slice(3, 6).join(" "),
-    groups.slice(6, 9).join(" "),
-    groups.slice(9, 12).join(" "),
-  ].join("\n");
+
+  if (!peerIdentityPublicBytes) {
+    return signalProtocol.computeSafetyNumber(peerUsid);
+  }
+
+  const scoped = Object.create(SignalProtocol.prototype);
+  scoped.crypto = signalProtocol.crypto;
+  scoped.identity = {
+    identityPublicBytes: signalProtocol.identity.identityPublicBytes,
+  };
+  scoped._sessionMeta = new Map([
+    [peerUsid, { peerIdentityPublicBytes }],
+  ]);
+  return scoped.computeSafetyNumber(peerUsid);
 }
 
 /**
@@ -2691,14 +2609,12 @@ function formatSafetyNumber(hashBytes) {
 async function showSafetyNumbers() {
   if (!currentChatUsid) return;
 
-  // Ensure our hashed USID is ready (normally cached at startup)
-  // myUsid is already the hashed USID — no re-hash needed
   if (!myHashedUsid && myUsid) {
     myHashedUsid = myUsid;
   }
 
-  if (!myIdentityPublicKeyHex) {
-    showSnackbar("Your identity key is not ready yet", "warn");
+  if (!signalProtocol?.identity?.identityPublicBytes) {
+    showSnackbar("Your encryption identity is not ready yet", "warn");
     return;
   }
 
@@ -2709,27 +2625,51 @@ async function showSafetyNumbers() {
   }
 
   try {
-    const res = await authFetch(`/public-key/${currentChatUsid}`);
+    const sessionPeerKey =
+      signalProtocol._sessionMeta?.get(currentChatUsid)?.peerIdentityPublicBytes ||
+      null;
 
-    if (!res.ok) {
-      showSnackbar("Peer has not uploaded their identity key yet", "warn");
-      return;
+    let peerKeyBytes = sessionPeerKey;
+    if (!peerKeyBytes) {
+      const res = await authFetch(
+        `/public-key/${encodeURIComponent(currentChatUsid)}`,
+      );
+
+      if (!res.ok) {
+        showSnackbar("Peer has not uploaded their encryption identity key yet", "warn");
+        return;
+      }
+
+      const { publicKey: theirPubKeyB64, source } = await res.json();
+
+      // Only accept Signal X25519 bundle keys; reject legacy P-256 fallback rows
+      // so two users never hash mismatched key types or encodings.
+      if (
+        source !== "bundle" ||
+        typeof theirPubKeyB64 !== "string" ||
+        !theirPubKeyB64 ||
+        theirPubKeyB64 === "placeholder-public-key"
+      ) {
+        showSnackbar("Peer has not uploaded their encryption identity key yet", "warn");
+        return;
+      }
+
+      try {
+        peerKeyBytes = signalProtocol.crypto.base64ToBuffer(theirPubKeyB64);
+      } catch (_) {
+        showSnackbar("Peer encryption identity key is invalid", "error");
+        return;
+      }
+
+      if (!(peerKeyBytes instanceof Uint8Array) || peerKeyBytes.length !== 32) {
+        showSnackbar("Peer encryption identity key is invalid", "error");
+        return;
+      }
     }
 
-    const { publicKey: theirPubKeyHex } = await res.json();
-
-    if (!theirPubKeyHex || theirPubKeyHex === "placeholder-public-key") {
-      showSnackbar("Peer has not uploaded their identity key yet", "warn");
-      return;
-    }
-
-    // KEY FIX: pass myHashedUsid (sha256 of our raw USID) and currentChatUsid
-    // (already a sha256 hash from the contacts list) — both are the same format now.
     const safetyNumber = await computeSafetyNumber(
-      myHashedUsid,
-      myIdentityPublicKeyHex,
       currentChatUsid,
-      theirPubKeyHex,
+      sessionPeerKey ? null : peerKeyBytes,
     );
 
     currentSafetyNumber = safetyNumber;
