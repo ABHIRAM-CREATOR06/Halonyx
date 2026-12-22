@@ -76,7 +76,6 @@ If a task seems to need one of these, **stop and ask**. "Nearby" or "cleanup" is
 - Never assume an author. If none is configured, ask.
 - Stage specific paths, never `git add -A`. Check `git diff --staged` first.
 - Small, single-purpose commits. Conventional Commits (`type(scope): summary`, under about 72 chars, body explains why).
-- Agent commits end with a blank line, then `Co-authored-by: Manus <dev-agent@manus.ai>`.
 - No force-push, history rewrites or Git config changes without approval. A secret found in history must be rotated.
 
 ## Tests
