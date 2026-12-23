@@ -233,7 +233,7 @@ test("legacy identity is adopted only after confirmation and remains isolated", 
   await accountA.init("account-a", "not-a-secret-test-token");
   assert.equal(confirmCount, 1);
   assert.deepEqual(accountA.identity.identityPublicBytes, identity.identityPublicBytes);
-  assert.equal(accountA.sessions.has("peer-a"), true);
+  assert.equal(accountA.sessions.has("peer-a"), false);
   assert.equal((await accountA.idb.loadOpkState()).count, 1);
 
   const accountB = protocolFor("account-b");
@@ -248,7 +248,7 @@ test("legacy identity is adopted only after confirmation and remains isolated", 
   reopenedA.setUserId("account-a");
   await reopenedA.open();
   assert.deepEqual((await reopenedA.loadIdentity()).identityPublicBytes, identity.identityPublicBytes);
-  assert.equal((await reopenedA.loadAllSessions()).length, 1);
+  assert.equal((await reopenedA.loadAllSessions()).length, 0);
   globalThis.window = previousWindow;
 });
 
@@ -301,14 +301,14 @@ test("consumed OPK state remains consumed after reopening the account store", as
   assert.deepEqual(saved.keys, []);
 });
 
-test("unsupported saved ratchet state fails without deleting the stored session", async () => {
+test("unsupported saved ratchet state is discarded and requires session setup", async () => {
   const protocol = protocolFor("account-a");
   await protocol.init("account-a", "test-token");
   await protocol.idb.saveSession("peer-a", { version: 999 });
 
   const reopened = protocolFor("account-a");
-  await assert.rejects(reopened.init("account-a", "test-token"), /malformed or unsupported/);
-  assert.equal((await reopened.idb.loadSession("peer-a")).ratchetState.version, 999);
+  await reopened.init("account-a", "test-token");
+  assert.equal(await reopened.idb.loadSession("peer-a"), null);
 });
 
 test("malformed or missing saved identity fails without replacing stored data", async () => {

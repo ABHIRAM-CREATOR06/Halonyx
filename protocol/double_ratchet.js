@@ -1,220 +1,140 @@
-/**
- * Double Ratchet Algorithm — Fixed Implementation
- *
- * Bug 3 fix: kdfRootKey now uses HKDF (Signal spec) instead of PBKDF2.
- * Bug 4 fix: kdfRootKey no longer calls exportKey() on a non-extractable key.
- *            HKDF.deriveBits() returns raw bytes directly — no export needed.
- *
- * Private DH keys are CryptoKey objects throughout (never raw Uint8Array).
- * CryptoKey objects are structured-clone-compatible → stored directly in IndexedDB.
- *
- * Reference: https://signal.org/docs/specifications/doubleratchet/
- */
+/** Signal Double Ratchet with bounded, expiring skipped message keys. */
 class DoubleRatchet {
+  static MAX_SKIP = 1000;
+  static MAX_CACHED_SKIPPED_KEYS = 2000;
+  // Seven days; expired or evicted keys make sufficiently delayed messages fail.
+  static SKIPPED_KEY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
   constructor(cryptoUtils) {
     this.crypto = cryptoUtils || new CryptoUtils();
-
-    // Ratchet state (Uint8Array for chain keys; CryptoKey for DH keys)
-    this.rootKey          = null; // Uint8Array 32 bytes
-    this.sendingChainKey  = null; // Uint8Array 32 bytes
-    this.receivingChainKey = null; // Uint8Array 32 bytes
-    this.dhPublicKeyBytes = null; // Uint8Array — our current ratchet public key (sent in headers)
-    this.dhPrivateKey     = null; // CryptoKey  — our current ratchet private key
-    this.skippedKeys      = new Map(); // hex(dhPub+msgNum) → Uint8Array msgKey
-
-    this._ratchetInfo  = new TextEncoder().encode('HalonyxRatchet');
-    this._chainInfo    = new TextEncoder().encode('HalonyxChain');
+    this.rootKey = null; this.sendingChainKey = null; this.receivingChainKey = null;
+    this.dhPublicKeyBytes = null; this.dhPrivateKey = null;
+    this._lastPeerRatchetKey = null; this._pendingRemoteKey = null;
+    this.Ns = 0; this.Nr = 0; this.PN = 0;
+    this.skippedKeys = new Map();
+    this._decryptQueue = Promise.resolve();
+    this._ratchetInfo = new TextEncoder().encode('HalonyxRatchet');
   }
 
-  /**
-   * Initialize the Double Ratchet from the X3DH shared secret.
-   *
-   * @param {Uint8Array} sharedSecret   32-byte output from X3DH
-   * @param {Uint8Array} remotePublicKeyBytes  Peer's ratchet public key (their SPK public bytes)
-   * @param {boolean}    isInitiator
-   */
   async initialize(sharedSecret, remotePublicKeyBytes, isInitiator, initialDhKeyPair = null) {
     this.rootKey = sharedSecret;
-
-    // A responder starts from its signed pre-key: this is the private key paired
-    // with the public key the initiator used for the first ratchet step.
     const kp = initialDhKeyPair || await this.crypto.generateDhKeyPair();
-    this.dhPrivateKey     = kp.privateKey;     // CryptoKey
-    this.dhPublicKeyBytes = kp.publicKeyBytes; // Uint8Array
-
+    this.dhPrivateKey = kp.privateKey; this.dhPublicKeyBytes = kp.publicKeyBytes;
     if (isInitiator) {
-      // Initiator performs the first DH ratchet step immediately
-      const dhOut = await this.crypto.deriveBits(this.dhPrivateKey, remotePublicKeyBytes);
-      const [newRoot, sendCK] = await this._kdfRootKey(this.rootKey, dhOut);
-      this.rootKey          = newRoot;
-      this.sendingChainKey  = sendCK;
-      this.receivingChainKey = null; // set when first message arrives
-    } else {
-      // Responder waits; initiator's first message will trigger the ratchet
-      this.sendingChainKey  = null;
-      this.receivingChainKey = null;
-      // Store the remote key so we can ratchet when we first need to send
-      this._pendingRemoteKey = remotePublicKeyBytes;
-    }
+      const [root, send] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remotePublicKeyBytes));
+      this.rootKey = root; this.sendingChainKey = send;
+    } else this._pendingRemoteKey = remotePublicKeyBytes;
   }
 
-  // ── KDF functions ─────────────────────────────────────────────────────────
-
-  /**
-   * KDF_RK: derive new (rootKey, chainKey) from current rootKey and DH output.
-   * Bug 3 & 4 fix: uses HKDF, returns raw bytes — no exportKey() call.
-   */
   async _kdfRootKey(rootKey, dhOutput) {
-    const ikm     = this.crypto.concatArrays(rootKey, dhOutput);
-    const derived = await this.crypto.hkdf(ikm, rootKey, this._ratchetInfo, 64);
-    return [derived.slice(0, 32), derived.slice(32, 64)];
+    const derived = await this.crypto.hkdf(this.crypto.concatArrays(rootKey, dhOutput), rootKey, this._ratchetInfo, 64);
+    return [derived.slice(0, 32), derived.slice(32)];
   }
-
-  /**
-   * KDF_CK: derive (messageKey, newChainKey) from current chain key.
-   * Uses HMAC-SHA-256 with fixed constants per the Signal spec.
-   */
   async _kdfChainKey(chainKey) {
-    const msgKey      = await this.crypto.sign(new Uint8Array([1]), chainKey);
-    const newChainKey = await this.crypto.sign(new Uint8Array([2]), chainKey);
-    return [msgKey.slice(0, 32), newChainKey];
+    return [(await this.crypto.sign(new Uint8Array([1]), chainKey)).slice(0, 32), await this.crypto.sign(new Uint8Array([2]), chainKey)];
+  }
+  _keyId(dh, n) { return `${this.crypto.toHexString(dh)}:${n}`; }
+  _pruneExpired(now = Date.now()) {
+    for (const [id, entry] of this.skippedKeys) if (now - entry.insertedAt >= DoubleRatchet.SKIPPED_KEY_TTL_MS) this.skippedKeys.delete(id);
+  }
+  _cache(dh, n, key, now = Date.now()) {
+    this.skippedKeys.set(this._keyId(dh, n), { key, dhPublicKeyBytes: dh.slice(), n, insertedAt: now });
+    while (this.skippedKeys.size > DoubleRatchet.MAX_CACHED_SKIPPED_KEYS) this.skippedKeys.delete(this.skippedKeys.keys().next().value);
+  }
+  async _skipUntil(until, dh) {
+    if (!Number.isInteger(until) || until < 0 || until > 0xffffffff) throw new Error('[DR] Invalid message counter');
+    const gap = until - this.Nr;
+    if (gap < 0) throw new Error('[DR] Message counter was already consumed');
+    if (gap > DoubleRatchet.MAX_SKIP) throw new Error('[DR] Message gap exceeds limit');
+    if (gap && !this.receivingChainKey) throw new Error('[DR] No receiving chain key');
+    for (; this.Nr < until; this.Nr++) {
+      const [key, next] = await this._kdfChainKey(this.receivingChainKey);
+      this.receivingChainKey = next; this._cache(dh, this.Nr, key);
+    }
+  }
+  async _dhRatchetReceive(remote) {
+    this.PN = this.Ns; this.Ns = 0; this.Nr = 0;
+    const [root1, recv] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
+    this.rootKey = root1; this.receivingChainKey = recv;
+    const kp = await this.crypto.generateDhKeyPair(); this.dhPrivateKey = kp.privateKey; this.dhPublicKeyBytes = kp.publicKeyBytes;
+    const [root2, send] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
+    this.rootKey = root2; this.sendingChainKey = send;
+  }
+  _aad(header) {
+    const dh = header.dhPublicKeyBytes, iv = header.iv;
+    if (!(dh instanceof Uint8Array) || dh.length !== 32 || !(iv instanceof Uint8Array) || iv.length !== 12 ||
+      !Number.isInteger(header.pn) || header.pn < 0 || header.pn > 0xffffffff ||
+      !Number.isInteger(header.n) || header.n < 0 || header.n > 0xffffffff || header.v !== 2) throw new Error('[DR] Invalid header');
+    const out = new Uint8Array(53), view = new DataView(out.buffer);
+    out[0] = 2; out.set(dh, 1); view.setUint32(33, header.pn); view.setUint32(37, header.n); out.set(iv, 41); return out;
   }
 
-  // ── DH Ratchet step ───────────────────────────────────────────────────────
-
-  async _dhRatchetReceive(newRemotePublicBytes) {
-    // Step 1: derive new receiving chain key
-    const dhOut1 = await this.crypto.deriveBits(this.dhPrivateKey, newRemotePublicBytes);
-    const [root1, recvCK] = await this._kdfRootKey(this.rootKey, dhOut1);
-    this.rootKey           = root1;
-    this.receivingChainKey = recvCK;
-
-    // Step 2: generate our new ratchet key pair
-    const kp = await this.crypto.generateDhKeyPair();
-    this.dhPrivateKey     = kp.privateKey;
-    this.dhPublicKeyBytes = kp.publicKeyBytes;
-
-    // Step 3: derive new sending chain key
-    const dhOut2 = await this.crypto.deriveBits(this.dhPrivateKey, newRemotePublicBytes);
-    const [root2, sendCK] = await this._kdfRootKey(this.rootKey, dhOut2);
-    this.rootKey         = root2;
-    this.sendingChainKey = sendCK;
-  }
-
-  // ── Encrypt ───────────────────────────────────────────────────────────────
-
-  async encrypt(plaintext, additionalData = null) {
-    // Responder: perform first send-ratchet lazily on first outbound message
+  async encrypt(plaintext) {
     if (!this.sendingChainKey && this._pendingRemoteKey) {
-      // Step 1: DH with peer's initial ratchet key to bring rootKey to initiator's state
-      const dhOut1 = await this.crypto.deriveBits(this.dhPrivateKey, this._pendingRemoteKey);
-      const [root1, recvCK] = await this._kdfRootKey(this.rootKey, dhOut1);
-      this.rootKey = root1;
-      this.receivingChainKey = recvCK;
-
-      // Step 2: Generate new ratchet keypair and derive sending chain key
-      const kp = await this.crypto.generateDhKeyPair();
-      this.dhPrivateKey = kp.privateKey;
-      this.dhPublicKeyBytes = kp.publicKeyBytes;
-
-      const dhOut2 = await this.crypto.deriveBits(this.dhPrivateKey, this._pendingRemoteKey);
-      const [root2, sendCK] = await this._kdfRootKey(this.rootKey, dhOut2);
-      this.rootKey = root2;
-      this.sendingChainKey = sendCK;
-      this._pendingRemoteKey = null;
+      const remote = this._pendingRemoteKey;
+      const [r, recv] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
+      this.rootKey = r; this.receivingChainKey = recv;
+      const kp = await this.crypto.generateDhKeyPair(); this.dhPrivateKey = kp.privateKey; this.dhPublicKeyBytes = kp.publicKeyBytes;
+      const [r2, send] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
+      this.rootKey = r2; this.sendingChainKey = send; this._pendingRemoteKey = null;
     }
-
     if (!this.sendingChainKey) throw new Error('[DR] Not initialized for sending');
-
-    const [msgKey, newCK] = await this._kdfChainKey(this.sendingChainKey);
-    this.sendingChainKey = newCK;
-
-    const iv         = this.crypto.generateNonce(12);
-    const data       = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : plaintext;
-    const ciphertext = await this.crypto.encrypt(data, msgKey, iv, additionalData);
-
-    return {
-      header: { dhPublicKeyBytes: this.dhPublicKeyBytes, iv },
-      ciphertext,
-    };
+    if (this.Ns > 0xffffffff || this.PN > 0xffffffff) throw new Error('[DR] Message counter exhausted');
+    const n = this.Ns++, pn = this.PN;
+    const [key, next] = await this._kdfChainKey(this.sendingChainKey); this.sendingChainKey = next;
+    const iv = this.crypto.generateNonce(12), header = { v: 2, dhPublicKeyBytes: this.dhPublicKeyBytes, pn, n, iv };
+    const data = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : plaintext;
+    return { header, ciphertext: await this.crypto.encrypt(data, key, iv, this._aad(header)) };
   }
 
-  // ── Decrypt ───────────────────────────────────────────────────────────────
-
-  async decrypt(message, additionalData = null) {
-    const { header, ciphertext } = message;
-    const { dhPublicKeyBytes, iv } = header;
-
-    // Snapshot all mutable ratchet state before any mutation. AES-GCM
-    // authentication must precede state commitment: if authentication fails,
-    // the original session state must be preserved intact.
-    const snapshot = {
-      rootKey: this.rootKey,
-      sendingChainKey: this.sendingChainKey,
-      receivingChainKey: this.receivingChainKey,
-      dhPublicKeyBytes: this.dhPublicKeyBytes,
-      dhPrivateKey: this.dhPrivateKey,
-      _lastPeerRatchetKey: this._lastPeerRatchetKey,
-      _pendingRemoteKey: this._pendingRemoteKey,
-    };
-
+  async decrypt(message) {
+    const run = () => this._decryptTransactional(message);
+    const result = this._decryptQueue.then(run, run); this._decryptQueue = result.catch(() => {}); return result;
+  }
+  async _decryptTransactional(message) {
+    const snapshot = this.getState();
+    this.restoreState({ ...snapshot, skippedKeys: snapshot.skippedKeys.map(e => ({ ...e })), version: 4 });
     try {
-      // Check if this is a new ratchet key from the peer
-      const isDifferentKey = !this.dhPublicKeyBytes ||
-        !this.crypto.constantTimeEquals(dhPublicKeyBytes, this._lastPeerRatchetKey || new Uint8Array(0));
-
-      if (isDifferentKey) {
-        this._lastPeerRatchetKey = dhPublicKeyBytes;
-        await this._dhRatchetReceive(dhPublicKeyBytes);
+      const { header, ciphertext } = message; const aad = this._aad(header);
+      this._pruneExpired();
+      const id = this._keyId(header.dhPublicKeyBytes, header.n);
+      let key, cached = this.skippedKeys.has(id);
+      if (cached) key = this.skippedKeys.get(id).key;
+      else {
+        const different = !this._lastPeerRatchetKey || !this.crypto.constantTimeEquals(header.dhPublicKeyBytes, this._lastPeerRatchetKey);
+        if (different) {
+          if (this._lastPeerRatchetKey && this.receivingChainKey) await this._skipUntil(header.pn, this._lastPeerRatchetKey);
+          await this._dhRatchetReceive(header.dhPublicKeyBytes); this._lastPeerRatchetKey = header.dhPublicKeyBytes.slice();
+        }
+        await this._skipUntil(header.n, this._lastPeerRatchetKey);
+        if (!this.receivingChainKey) throw new Error('[DR] No receiving chain key');
+        [key, this.receivingChainKey] = await this._kdfChainKey(this.receivingChainKey); this.Nr = header.n + 1;
       }
-
-      if (!this.receivingChainKey) throw new Error('[DR] No receiving chain key');
-
-      const [msgKey, newCK] = await this._kdfChainKey(this.receivingChainKey);
-      this.receivingChainKey = newCK;
-
-      const plaintext = await this.crypto.decrypt(ciphertext, msgKey, iv, additionalData);
+      const plaintext = await this.crypto.decrypt(ciphertext, key, header.iv, aad);
+      if (cached) this.skippedKeys.delete(id);
       return new TextDecoder().decode(plaintext);
-    } catch (e) {
-      // Restore pre-decrypt state — unauthenticated ciphertext must not
-      // permanently mutate the receiving session.
-      this.rootKey = snapshot.rootKey;
-      this.sendingChainKey = snapshot.sendingChainKey;
-      this.receivingChainKey = snapshot.receivingChainKey;
-      this.dhPublicKeyBytes = snapshot.dhPublicKeyBytes;
-      this.dhPrivateKey = snapshot.dhPrivateKey;
-      this._lastPeerRatchetKey = snapshot._lastPeerRatchetKey;
-      this._pendingRemoteKey = snapshot._pendingRemoteKey;
-      throw e;
+    } catch (error) {
+      this.restoreState(snapshot);
+      throw error;
     }
   }
-
-  // ── State serialization for IndexedDB ────────────────────────────────────
-  // CryptoKey objects are structured-clone-compatible — stored as-is in IDB.
 
   getState() {
-    return {
-      version:               3,
-      rootKey:               this.rootKey,
-      sendingChainKey:       this.sendingChainKey,
-      receivingChainKey:     this.receivingChainKey,
-      dhPublicKeyBytes:      this.dhPublicKeyBytes,
-      dhPrivateKey:          this.dhPrivateKey,        // CryptoKey — IDB handles this
-      _lastPeerRatchetKey:   this._lastPeerRatchetKey,
-      _pendingRemoteKey:     this._pendingRemoteKey,
-    };
+    this._pruneExpired();
+    return { version: 4, rootKey: this.rootKey, sendingChainKey: this.sendingChainKey, receivingChainKey: this.receivingChainKey,
+      dhPublicKeyBytes: this.dhPublicKeyBytes, dhPrivateKey: this.dhPrivateKey, _lastPeerRatchetKey: this._lastPeerRatchetKey,
+      _pendingRemoteKey: this._pendingRemoteKey, Ns: this.Ns, Nr: this.Nr, PN: this.PN,
+      skippedKeys: Array.from(this.skippedKeys.values(), e => ({ ...e })) };
   }
-
   restoreState(state) {
-    this.rootKey               = state.rootKey;
-    this.sendingChainKey       = state.sendingChainKey;
-    this.receivingChainKey     = state.receivingChainKey;
-    this.dhPublicKeyBytes      = state.dhPublicKeyBytes;
-    this.dhPrivateKey          = state.dhPrivateKey;   // CryptoKey — restored directly
-    this._lastPeerRatchetKey   = state._lastPeerRatchetKey;
-    this._pendingRemoteKey     = state._pendingRemoteKey;
+    if (!state || state.version !== 4) throw new Error('[DR] Unsupported ratchet state version; session setup required');
+    if (![state.Ns, state.Nr, state.PN].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) || !Array.isArray(state.skippedKeys)) throw new Error('[DR] Malformed ratchet state');
+    this.rootKey = state.rootKey; this.sendingChainKey = state.sendingChainKey; this.receivingChainKey = state.receivingChainKey;
+    this.dhPublicKeyBytes = state.dhPublicKeyBytes; this.dhPrivateKey = state.dhPrivateKey; this._lastPeerRatchetKey = state._lastPeerRatchetKey;
+    this._pendingRemoteKey = state._pendingRemoteKey; this.Ns = state.Ns; this.Nr = state.Nr; this.PN = state.PN;
+    this.skippedKeys = new Map(state.skippedKeys.map(e => [this._keyId(e.dhPublicKeyBytes, e.n), { ...e }]));
+    this._pruneExpired();
   }
 }
-
 if (typeof module !== 'undefined' && module.exports) module.exports = DoubleRatchet;
 else if (typeof window !== 'undefined') window.DoubleRatchet = DoubleRatchet;

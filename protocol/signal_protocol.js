@@ -60,9 +60,12 @@ class SignalProtocol {
 
   _validateRatchetState(state) {
     const bytes = (value, optional = false) => optional && value == null || value instanceof Uint8Array && value.length === 32;
-    if (!state || state.version !== 3 || !bytes(state.rootKey) || !bytes(state.dhPublicKeyBytes) ||
+    if (!state || state.version !== 4 || !bytes(state.rootKey) || !bytes(state.dhPublicKeyBytes) ||
         !bytes(state.sendingChainKey, true) || !bytes(state.receivingChainKey, true) ||
         !bytes(state._lastPeerRatchetKey, true) || !bytes(state._pendingRemoteKey, true) ||
+        ![state.Ns, state.Nr, state.PN].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
+        !Array.isArray(state.skippedKeys) || state.skippedKeys.some(e => !bytes(e.dhPublicKeyBytes) || !bytes(e.key) ||
+          !Number.isInteger(e.n) || e.n < 0 || e.n > 0xffffffff || !Number.isFinite(e.insertedAt)) ||
         !this._validateCryptoKey(state.dhPrivateKey, 'X25519', 'deriveBits')) {
       throw new Error('A saved peer session is malformed or unsupported; local session data was preserved');
     }
@@ -104,14 +107,12 @@ class SignalProtocol {
         }
         this._validateIdentity(legacy.identity, true);
         this._validateOpkState(legacy.opkState);
-        for (const { ratchetState } of unownedSessions) this._validateRatchetState(ratchetState);
         const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function' &&
           window.confirm(`A legacy encryption identity without account metadata was found on this device. Use it for the account ${userId}? This will associate that saved identity with this account. Other accounts on this browser will receive separate identities. The original local records will be preserved.`);
         if (!confirmed) throw new Error('Saved local identity was not adopted; existing key data was preserved');
         await this.idb.adoptLegacyData((identity, opkState, sessions) => {
           this._validateIdentity(identity, true);
           this._validateOpkState(opkState);
-          for (const { ratchetState } of sessions) this._validateRatchetState(ratchetState);
         });
         stored = await this.idb.loadIdentity();
         this._validateIdentity(stored);
@@ -150,12 +151,18 @@ class SignalProtocol {
 
     // Restore any persisted sessions
     const savedSessions = await this.idb.loadAllSessions();
-    for (const { ratchetState } of savedSessions) this._validateRatchetState(ratchetState);
     for (const { peerId, ratchetState } of savedSessions) {
-      const dr = new DoubleRatchet(this.crypto);
-      dr.restoreState(ratchetState);
-      this.sessions.set(peerId, dr);
-      console.log(`[Signal] Restored session with ${peerId.substring(0, 12)}…`);
+      try {
+        this._validateRatchetState(ratchetState);
+        const dr = new DoubleRatchet(this.crypto);
+        dr.restoreState(ratchetState);
+        this.sessions.set(peerId, dr);
+        console.log(`[Signal] Restored session with ${peerId.substring(0, 12)}…`);
+      } catch (error) {
+        // Old state has no counters or skipped-key cache and cannot safely resume.
+        await this.idb.deleteSession(peerId);
+        console.warn('[Signal] Discarded incompatible saved session; session setup is required');
+      }
     }
 
     this._ready = true;
@@ -405,7 +412,10 @@ class SignalProtocol {
     // Encode for wire transmission
     return {
       header: {
+        v: result.header.v,
         dhPublicKeyBytes: this.crypto.bufferToBase64(result.header.dhPublicKeyBytes),
+        pn: result.header.pn,
+        n: result.header.n,
         iv:               this.crypto.bufferToBase64(result.header.iv),
       },
       ciphertext: this.crypto.bufferToBase64(result.ciphertext),
@@ -422,9 +432,17 @@ class SignalProtocol {
     const dr = this.sessions.get(peerUsid);
     if (!dr) throw new Error(`[Signal] No session with ${peerUsid}`);
 
+    const h = wireMsg?.header;
+    const validCounter = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+    if (!h || h.v !== 2 || !validCounter(h.pn) || !validCounter(h.n) || typeof h.dhPublicKeyBytes !== 'string' || typeof h.iv !== 'string' || typeof wireMsg.ciphertext !== 'string') {
+      throw new Error('[Signal] Malformed encrypted message header');
+    }
     const msg = {
       header: {
+        v: h.v,
         dhPublicKeyBytes: this.crypto.base64ToBuffer(wireMsg.header.dhPublicKeyBytes),
+        pn: h.pn,
+        n: h.n,
         iv:               this.crypto.base64ToBuffer(wireMsg.header.iv),
       },
       ciphertext: this.crypto.base64ToBuffer(wireMsg.ciphertext),

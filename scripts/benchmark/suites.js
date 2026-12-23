@@ -200,7 +200,10 @@ async function runPipeline(engine) {
   const harness = await openLoopback(1, async (frame) => {
     const encrypted = {
       header: {
+        v: frame.encrypted.header.v,
         dhPublicKeyBytes: Uint8Array.from(Buffer.from(frame.encrypted.header.dhPublicKeyBytes, 'base64')),
+        pn: frame.encrypted.header.pn,
+        n: frame.encrypted.header.n,
         iv: Uint8Array.from(Buffer.from(frame.encrypted.header.iv, 'base64')),
       },
       ciphertext: Uint8Array.from(Buffer.from(frame.encrypted.ciphertext, 'base64')),
@@ -216,7 +219,10 @@ async function runPipeline(engine) {
       const encrypted = await alice.encrypt(JSON.stringify(envelope));
       await harness.deliver({ id: envelope.id, encrypted: {
         header: {
+          v: encrypted.header.v,
           dhPublicKeyBytes: Buffer.from(encrypted.header.dhPublicKeyBytes).toString('base64'),
+          pn: encrypted.header.pn,
+          n: encrypted.header.n,
           iv: Buffer.from(encrypted.header.iv).toString('base64'),
         },
         ciphertext: Buffer.from(encrypted.ciphertext).toString('base64'),
