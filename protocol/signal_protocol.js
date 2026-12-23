@@ -194,6 +194,17 @@ class SignalProtocol {
   }
 
   async replenishPreKeysIfNecessary() {
+    if (this._preKeyReplenishment) return this._preKeyReplenishment;
+    const replenishment = this._replenishPreKeysIfNecessary();
+    this._preKeyReplenishment = replenishment;
+    try {
+      return await replenishment;
+    } finally {
+      if (this._preKeyReplenishment === replenishment) this._preKeyReplenishment = null;
+    }
+  }
+
+  async _replenishPreKeysIfNecessary() {
     let opkState = await this.idb.loadOpkState() || { count: 0, keys: [], lastKeyId: 0 };
     this._validateOpkState(opkState);
     if (opkState.count < 20) {
@@ -345,6 +356,9 @@ class SignalProtocol {
         this.replenishPreKeysIfNecessary();
       }
     }
+    if (msg.opkId !== undefined && msg.opkId !== null && !myOpkPrivate) {
+      throw new Error('[Signal] One-time pre-key unavailable; rejecting mismatched X3DH session');
+    }
 
     // X3DH — responder path (4-DH if OPK was matched, else 3-DH fallback)
     const { sharedSecret } = await this.x3dh.processInitialMessage(
@@ -444,6 +458,11 @@ class SignalProtocol {
 
   hasSession(peerUsid) {
     return this.sessions.has(peerUsid);
+  }
+
+  isAwaitingFirstMessage(peerUsid) {
+    const dr = this.sessions.get(peerUsid);
+    return !!dr && !dr.receivingChainKey && dr._pendingRemoteKey instanceof Uint8Array;
   }
 
   /**
