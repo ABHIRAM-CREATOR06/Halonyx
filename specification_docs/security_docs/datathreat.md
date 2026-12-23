@@ -660,6 +660,30 @@ Remote Markdown images can disclose the recipient's IP address and request metad
 
 ---
 
+### 3.26 Threat T-26 — Skipped Ratchet Key Exhaustion and Delayed Message Loss
+
+**Category:** Availability / Abuse
+**STRIDE:** Denial of Service, Tampering
+**Severity:** Medium
+
+**Description:**
+The Double Ratchet retains message keys so authenticated messages can be decrypted when they arrive out of order. Without limits, large message-number gaps or many skipped keys can consume CPU and memory. Expiring or evicting cached keys can also prevent legitimate delayed messages from decrypting.
+
+**Attack Vector:** An authenticated peer sends messages with large counters or advances across ratchet chains while earlier messages are delayed. Delivery delays can also cause cached keys to expire.
+
+**Affected Components:** `protocol/double_ratchet.js`, `protocol/signal_protocol.js`, and IndexedDB ratchet session state.
+
+**Impact:** Per-message KDF work and skipped-key storage are bounded. Messages whose keys expire or are evicted become undecryptable, and old-version sessions require setup again.
+
+**Mitigation:**
+- Version 2 headers authenticate `v`, DH public key, `pn`, `n`, and IV as canonical AES-GCM associated data.
+- Reject per-chain gaps above 1000 messages.
+- Cache at most 2000 skipped keys, evicting oldest entries first; expire entries after seven days.
+- Consume cached keys only after successful authentication. Persist counters and skipped keys in version 4 IndexedDB session state; discard older sessions and require session setup.
+
+**Status:** Mitigated with a delivery-availability tradeoff: sufficiently delayed messages may no longer decrypt.
+
+---
 ## 4. Threat Summary Matrix
 
 | ID | Threat | Severity | Component | Status |
@@ -687,6 +711,8 @@ Remote Markdown images can disclose the recipient's IP address and request metad
 | T-21 | Plaintext Client-Side Message History in `localStorage` | 🟠 High | `app.js`, `localStorage` | ✅ Mitigated |
 | T-22 | Group Metadata Leakage & Cross-Session Compromise | 🟠 High | `groups.js`, `envelope.js` | ✅ Mitigated |
 | T-23 | Accidental Credential Exfiltration & Data Loss (DLP Bypass) | 🟠 High | `dlp.js`, `app.js` | ✅ Mitigated |
+| T-26 | Skipped ratchet key exhaustion and delayed message loss | Medium | `protocol/` | Mitigated with bounded delayed-message availability |
+
 
 ---
 
@@ -724,7 +750,7 @@ Remote Markdown images can disclose the recipient's IP address and request metad
 ---
 
 *Generated: 2026-06-30*
-*Last Updated: 2026-10-17 — updated T-08 (JWT-authenticated WS register), T-09 (Caddy TLS reverse proxy), T-11 (CSP & DOM write sanitization), T-14 (per-recipient mailbox cap & 7-day TTL), and T-20*
+*Last Updated: 2026-12-23 — added T-26 and updated T-08 (JWT-authenticated WS register), T-09 (Caddy TLS reverse proxy), T-11 (CSP & DOM write sanitization), T-14 (per-recipient mailbox cap & 7-day TTL), and T-20*
 
 ## Security Disclaimer
 

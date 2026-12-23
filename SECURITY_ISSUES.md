@@ -1,0 +1,313 @@
+# Halonyx — Security Issues & Remediation Status
+
+This document catalogs security issues identified during the Halonyx security audit, their affected code paths, root causes, attack scenarios, and remediation status.
+
+---
+
+## Table of Contents
+
+1. [Fixed Issues](#fixed-issues)
+2. [Open Issues](#open-issues)
+3. [Hardening Recommendations](#hardening-recommendations)
+4. [Task Backlog](#task-backlog)
+
+---
+
+## Fixed Issues
+
+### F-1: Double Ratchet decrypt mutates ratchet state before AES-GCM authentication
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical |
+| **Status** | Fixed |
+| **Commit** | `3420df8 fix(crypto): preserve sessions on decrypt failure` |
+| **Files** | `protocol/double_ratchet.js` |
+
+#### Root cause
+
+`DoubleRatchet.decrypt()` (line 144-164) performed the following operations **before** AES-GCM authentication at line 162:
+
+1. `_dhRatchetReceive(dhPublicKeyBytes)` — mutated `rootKey`, `receivingChainKey`, `dhPrivateKey`, `dhPublicKeyBytes`, `sendingChainKey` (lines 153-154).
+2. Advanced `receivingChainKey` via `_kdfChainKey()` (lines 159-160).
+
+Only after these mutations did it call `this.crypto.decrypt(ciphertext, msgKey, iv, additionalData)` (line 162), which performs AES-GCM authentication. If authentication failed (throwing a `DOMException`), the ratchet state was already irreversibly corrupted.
+
+#### Attack scenario
+
+1. Attacker sends a forged or corrupted ciphertext over the WebSocket `message` path.
+2. `decrypt()` mutates the receiving session's ratchet state before authentication.
+3. AES-GCM rejects the unauthenticated ciphertext, but the session's chain keys and DH ratchet are already desynchronized from the peer.
+4. The session is permanently unusable for decrypting subsequent legitimate messages from that peer.
+
+#### Remediation
+
+`decrypt()` now snapshots all mutable ratchet state before any mutation. On authentication failure (or any error), the original pre-decrypt state is restored before the error propagates. AES-GCM authentication now precedes state commitment.
+
+#### Code change
+
+```js
+// Before (vulnerable):
+if (isDifferentKey) {
+  this._lastPeerRatchetKey = dhPublicKeyBytes;
+  await this._dhRatchetReceive(dhPublicKeyBytes);  // mutates state before auth
+}
+if (!this.receivingChainKey) throw new Error('[DR] No receiving chain key');
+const [msgKey, newCK] = await this._kdfChainKey(this.receivingChainKey);
+this.receivingChainKey = newCK;  // mutates state before auth
+const plaintext = await this.crypto.decrypt(ciphertext, msgKey, iv, additionalData);  // auth happens here
+
+// After (fixed):
+const snapshot = { ...all mutable state... };
+try {
+  // ... same mutations ...
+  const plaintext = await this.crypto.decrypt(ciphertext, msgKey, iv, additionalData);
+  return new TextDecoder().decode(plaintext);
+} catch (e) {
+  // Restore pre-decrypt state
+  this.rootKey = snapshot.rootKey;
+  // ... etc ...
+  throw e;
+}
+```
+
+---
+
+### F-2: Decrypt failure automatically destroys established session
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical |
+| **Status** | Fixed |
+| **Commit** | `3420df8 fix(crypto): preserve sessions on decrypt failure` |
+| **Files** | `frontend/js/app.js` |
+
+#### Root cause
+
+`handleWSMessage()` `case "message"` (lines 912-925) called `closeSession(from)` followed by `recoverSession(from)` on **any** `decrypt()` exception:
+
+```js
+} catch (e) {
+  console.error("[E2EE] Decryption failed", e);
+  await signalProtocol.closeSession(from);   // destroys established session
+  void recoverSession(from);                   // forces fresh X3DH handshake
+  displayContent = "[Encrypted message — secure session is refreshing...]";
+}
+```
+
+`closeSession()` deletes the in-memory `DoubleRatchet` and the IndexedDB record. `recoverSession()` initiates a new X3DH handshake, meaning a single forged ciphertext caused complete session loss and forced renegotiation.
+
+#### Attack scenario
+
+1. Attacker sends one invalid ciphertext to a peer with an established session.
+2. `decrypt()` throws (authentication failure).
+3. `closeSession()` deletes the working session; `recoverSession()` starts a new X3DH exchange.
+4. All subsequent messages to/from that peer fail until rekeying completes — denial of service.
+5. Repeated invalid messages can repeatedly force session reinitialization and unnecessary key generation.
+
+#### Remediation
+
+Removed the automatic `closeSession()` / `recoverSession()` call. Invalid messages are now skipped with a placeholder display string, and the established session is preserved. Subsequent valid messages decrypt normally without unnecessary X3DH reinitialization.
+
+#### Code change
+
+```js
+} catch (e) {
+  console.error("[E2EE] Decryption failed; session preserved, message skipped", e);
+  displayContent = "[Encrypted message — could not be decrypted]";
+}
+```
+
+---
+
+## Open Issues
+
+### O-1: Skipped-key cache bounds can make very delayed messages unavailable
+
+| Field | Value |
+|-------|-------|
+| **Severity** | High |
+| **Status** | Fixed |
+| **Files** | `protocol/double_ratchet.js`, `protocol/signal_protocol.js` |
+
+#### Description
+
+Version 2 authenticated headers carry `pn` and `n`. The ratchet rejects gaps above `MAX_SKIP = 1000` per chain. Cached keys are capped at `MAX_CACHED_SKIPPED_KEYS = 2000`, expire after seven days, and are evicted oldest-first. Expiry runs while processing messages and serializing state. Keys are indexed by DH public key and message number, and are consumed only after successful authentication. Expired or evicted keys can make sufficiently delayed messages undecryptable. Ratchet state version 4 persists counters and cached keys in the existing IndexedDB session state; older versions are discarded on session loading and require session setup again. Skipped keys are not stored in localStorage.
+
+#### Attack scenario
+
+Delayed messages use cached keys indexed by DH public key and message number. The 1000 gap limit bounds work per chain; the 2000-entry cap bounds storage. Expired or evicted keys make sufficiently delayed messages undecryptable.
+
+#### Recommended fix
+
+Implemented a 1000-message per-chain gap limit, 2000-entry oldest-first cache bound, and seven-day expiry.
+
+---
+
+### O-2: No rate limiting on WebSocket message processing
+
+| Field | Value |
+|-------|-------|
+| **Severity** | High |
+| **Status** | Open |
+| **Files** | `frontend/js/app.js:876` |
+
+#### Description
+
+`handleWSMessage()` processes `message` and `x3dh_init` WebSocket events with no per-peer rate limiting, message-count throttling, or cooldown. An attacker controlling a WebSocket client can flood the target peer with invalid ciphertexts or stale `x3dh_init` messages.
+
+#### Attack scenario
+
+1. Attacker opens a WebSocket connection as a registered user.
+2. Sends a high volume of `message` events with forged ciphertexts to a target peer.
+3. Each triggers `decrypt()` exceptions (even though sessions are now preserved, CPU is consumed on each attempted decrypt).
+4. Combined with O-5, can force repeated `recoverSession()` calls and X3DH reinitialization.
+
+#### Recommended fix
+
+Implement per-peer rate limiting (token bucket or fixed window) on incoming `message` and `x3dh_init` events. Reject or drop messages exceeding the threshold before cryptographic processing.
+
+---
+
+### O-3: `recoverSession()` has no cooldown or max-attempt limit
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Medium |
+| **Status** | Open |
+| **Files** | `frontend/js/app.js:852` |
+
+#### Description
+
+`recoverSession()` deduplicates concurrent recovery by peer (`sessionRecoveryRequests` Map) but has no:
+- Cooldown period between recovery attempts
+- Maximum attempt count
+- Exponential backoff
+
+After the deduplicated promise resolves, a new invalid message can immediately trigger another recovery.
+
+#### Attack scenario
+
+1. Attacker sends a stream of invalid `message` events to a peer with an established session.
+2. Each invalid message that arrives when no recovery is in-flight triggers `recoverSession()`.
+3. `recoverSession()` calls `startX3dhSession()`, which generates new X25519 key pairs and sends `x3dh_init` over WebSocket.
+4. This causes unnecessary key generation, network traffic, and session churn.
+
+#### Recommended fix
+
+Add a per-peer recovery cooldown (e.g., 30 seconds) and a maximum attempt counter. After exceeding the limit, require manual user intervention (e.g., "Refresh session" button) before allowing another recovery.
+
+---
+
+### O-4: X3DH tie-break can be abused to force session replacement
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Medium |
+| **Status** | Open |
+| **Files** | `frontend/js/app.js:1040-1065` |
+
+#### Description
+
+The X3DH tie-break logic compares `localSessionId < data.sessionId` lexicographically. If the remote session ID is lexicographically larger, the local peer calls `closeSession(from)` and accepts the attacker's `x3dh_init`, replacing the established session.
+
+An attacker can choose a session ID that is lexicographically larger than the victim's (UUIDs are random, but an attacker can generate UUIDs until they find one that compares greater).
+
+#### Attack scenario
+
+1. Victim has an established session with session ID `aaa...`.
+2. Attacker sends `x3dh_init` with session ID `zzz...`.
+3. Tie-break: `local < remote` is true, so victim calls `closeSession()` and accepts attacker's session.
+4. Victim's working session is destroyed; attacker controls the new session context.
+
+#### Note
+
+This was partially mitigated in the X3DH session replacement fix (`establishedSessions` protection prevents replacement when a session is already established), but the tie-break logic itself remains theoretically abusable in edge cases where `establishedSessions` tracking doesn't apply.
+
+#### Recommended fix
+
+Reject `x3dh_init` messages that arrive when an established session already exists, regardless of session ID comparison. Only allow session replacement during the initial handshake window, not after establishment.
+
+---
+
+### O-5: Persisted ratchet state corruption can survive reload
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Medium |
+| **Status** | Open |
+| **Files** | `protocol/signal_protocol.js:422`, `protocol/double_ratchet.js:169` |
+
+#### Description
+
+`signal_protocol.decrypt()` persists ratchet state to IndexedDB after every successful decrypt (`await this.idb.saveSession(peerUsid, dr.getState())`). `_validateRatchetState()` checks structure (version, key lengths) but cannot detect logically corrupted state (e.g., advanced chain keys that don't match the peer).
+
+On reload (`init()` → `loadAllSessions()` → `restoreState()`), the corrupted persisted state is restored, potentially persisting a broken session across browser restarts.
+
+#### Attack scenario
+
+1. A race condition or prior bug causes ratchet state to be persisted in a corrupted but structurally valid form.
+2. User reloads the application.
+3. `init()` restores the corrupted session from IndexedDB.
+4. All subsequent messages fail to decrypt; user must manually clear session data.
+
+#### Recommended fix
+
+Add a "session generation" counter or hash to persisted state, and validate chain-key continuity against the peer's last known ratchet public key on restore. If validation fails, discard the persisted session and require rekeying.
+
+---
+
+### O-6: Error messages may leak cryptographic details
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Low |
+| **Status** | Open |
+| **Files** | `protocol/double_ratchet.js:157,171` |
+
+#### Description
+
+`decrypt()` throws descriptive errors like `[DR] No receiving chain key` that reveal internal ratchet state. These are logged to the console via `console.error("[E2EE] Decryption failed", e)` in `app.js`, potentially exposing implementation details to an attacker who can observe logs.
+
+#### Recommended fix
+
+Use generic error messages for cryptographic failures (e.g., `[DR] Decryption failed`) and avoid exposing internal state variable names in error strings.
+
+---
+
+## Hardening Recommendations
+
+| # | Recommendation | Priority |
+|---|---------------|----------|
+| H-1 | Bound skipped-key storage and per-chain derivation work (O-1 / T-26) | Implemented: 2000-entry oldest-first eviction, seven-day expiry, 1000 per-chain gap limit |
+| H-2 | Add per-peer WebSocket message rate limiting (O-2) | High |
+| H-3 | Add recovery cooldown and max attempts (O-3) | Medium |
+| H-4 | Add session generation/integrity check on persisted state restore (O-5) | Medium |
+| H-5 | Generic cryptographic error messages (O-6) | Low |
+| H-6 | Add `Rejected` error classification for auth failures vs. malformed messages (distinguish attack types) | Medium |
+
+---
+
+## Task Backlog
+
+| ID | Description | Status |
+|----|-------------|--------|
+| T-1 | Complete full security audit report (5 confirmed findings from run-1 already exist in `security-audit/run-1/`) | Pending |
+| T-2 | Implement O-1 (skipped-keys cap) | Complete |
+| T-3 | Implement O-2 (WebSocket rate limiting) | Open |
+| T-4 | Implement O-3 (recovery cooldown) | Open |
+| T-5 | Implement O-4 (tie-break hardening) | Open |
+| T-6 | Implement O-5 (persisted state integrity) | Open |
+| T-7 | Implement O-6 (generic error messages) | Open |
+| T-8 | Add skipped-key availability and exhaustion threat to `datathreat.md` | Complete (T-26) |
+
+---
+
+## Affected Files Summary
+
+| File | Role |
+|------|------|
+| `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1 and O-1 fixed**, O-6 open |
+| `frontend/js/app.js` | WebSocket message handling — **F-2 fixed**, O-2, O-3, O-4 open |
+| `protocol/signal_protocol.js` | Protocol coordinator — version 2 counters/AAD and version 4 session loading |
+| `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |
