@@ -212,7 +212,7 @@ test("decrypt: valid message can still be decrypted after an invalid message", a
   assert.equal(await bob.decrypt(good2), "second valid after bad");
 });
 
-test("decrypt: messages without counters must be received in order", async (t) => {
+test("decrypt: message counters allow out-of-order delivery and preserve skipped keys", async (t) => {
   if (!(await supportsX25519())) return t.skip("Node WebCrypto in this environment does not support X25519");
 
   const { alice, bob } = await makeRatchetPair();
@@ -221,13 +221,10 @@ test("decrypt: messages without counters must be received in order", async (t) =
   const m2 = await alice.encrypt("two");
   const m3 = await alice.encrypt("three");
 
-  const before = snapshotState(bob);
-  await assert.rejects(() => bob.decrypt(m3));
-  assert.ok(statesEqual(before, snapshotState(bob)), "out-of-order failure must not mutate session state");
-
+  assert.equal(await bob.decrypt(m3), "three");
   assert.equal(await bob.decrypt(m1), "one");
   assert.equal(await bob.decrypt(m2), "two");
-  assert.equal(await bob.decrypt(m3), "three");
+  await assert.rejects(() => bob.decrypt(m3));
 });
 
 test("decrypt: duplicate messages are rejected without damaging the next message", async (t) => {
