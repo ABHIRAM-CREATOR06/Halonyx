@@ -149,8 +149,8 @@ Implemented a 1000-message per-chain gap limit, 2000-entry oldest-first cache bo
 | Field | Value |
 |-------|-------|
 | **Severity** | High |
-| **Status** | Open |
-| **Files** | `frontend/js/app.js:876` |
+| **Status** | Fixed |
+| **Files** | `frontend/js/app.js` (per-peer rate limiter + `handleWSMessage`) |
 
 #### Description
 
@@ -163,9 +163,20 @@ Implemented a 1000-message per-chain gap limit, 2000-entry oldest-first cache bo
 3. Each triggers `decrypt()` exceptions (even though sessions are now preserved, CPU is consumed on each attempted decrypt).
 4. Combined with O-5, can force repeated `recoverSession()` calls and X3DH reinitialization.
 
-#### Recommended fix
+#### Implemented fix
 
-Implement per-peer rate limiting (token bucket or fixed window) on incoming `message` and `x3dh_init` events. Reject or drop messages exceeding the threshold before cryptographic processing.
+Added a per-peer fixed-window rate limiter in `frontend/js/app.js`, enforced inside `handleWSMessage()` **before** any cryptographic or session work:
+
+- Separate fixed-window buckets per (peer, event type) for `message` and `x3dh_init`.
+- `message`: 30 events per 10 s per peer (allows bursty direct and group chat); `x3dh_init`: 8 events per 60 s per peer (X3DH key agreement is expensive).
+- Rate-limited frames are dropped before `signalProtocol.decrypt()`, `acceptSession()`, and `recoverSession()` — no decrypt, no queue, and no session recovery is triggered for a rejected frame.
+- Replays of already-accepted pending messages (post-handshake) are exempt from rate limiting, so normal delivery is not broken by the window that bounded a flood.
+- Rejected frames are dropped silently: only a truncated peer prefix (8 chars) and event type are logged. No message content, key, token, or session material is logged.
+- Enforcement layer: **client-side**. The expensive crypto work runs on the client in `handleWSMessage()`, so that is where the victim's CPU is protected. (Server-side HTTP/emergency rate limits already exist for signup, key upload, and `emergency_broadcast`; the relay does not add per-peer `message`/`x3dh_init` limits because it faithfully forwards frames and cannot bound client CPU.)
+
+#### Tests
+
+`tests/peer_rate_limiter.test.js` — 7 tests covering limit boundaries, window expiry/reset, normal delivery, per-peer isolation, per-event-type isolation, and snapshot non-sensitivity.
 
 ---
 
@@ -294,7 +305,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 |----|-------------|--------|
 | T-1 | Complete full security audit report (5 confirmed findings from run-1 already exist in `security-audit/run-1/`) | Pending |
 | T-2 | Implement O-1 (skipped-keys cap) | Complete |
-| T-3 | Implement O-2 (WebSocket rate limiting) | Open |
+| T-3 | Implement O-2 (WebSocket rate limiting) | Complete |
 | T-4 | Implement O-3 (recovery cooldown) | Open |
 | T-5 | Implement O-4 (tie-break hardening) | Open |
 | T-6 | Implement O-5 (persisted state integrity) | Open |
@@ -308,6 +319,6 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 | File | Role |
 |------|------|
 | `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1 and O-1 fixed**, O-6 open |
-| `frontend/js/app.js` | WebSocket message handling — **F-2 fixed**, O-2, O-3, O-4 open |
+| `frontend/js/app.js` | WebSocket message handling — **F-2 and O-2 fixed**, O-3, O-4 open |
 | `protocol/signal_protocol.js` | Protocol coordinator — version 2 counters/AAD and version 4 session loading |
 | `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |

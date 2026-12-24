@@ -166,8 +166,9 @@ Without rate limiting, an attacker can:
 - ✅ `express-rate-limit` applied to `POST /signup` (5 requests per 5 minutes per IP) and `POST /keys/upload` / `POST /keys/replenish` (10 requests per 5 minutes per IP).
 - ✅ UDP rate limiting via `RateBucket`: per-IP (1/30s) + global (5/min) with auto-ban after 5 violations.
 - ✅ WS emergency broadcast rate limiting: 1 per 60 seconds per user with auto-ban after 3 violations.
+- ✅ Client-side per-peer rate limiting on incoming WebSocket `message` (30/10 s) and `x3dh_init` (8/60 s) events in `frontend/js/app.js`, enforced before any cryptographic or session work; dropped frames are logged with only a truncated peer prefix — no plaintext, keys, or tokens.
 - ⚠️ Remaining: Mailbox size cap per recipient not yet enforced.
-- ⚠️ Remaining: WebSocket connection limits per IP not yet implemented.
+- ⚠️ Remaining: WebSocket connection limits per IP not yet implemented (server-side per-IP limit; the client-side per-peer limiter above is defense-in-depth and does not replace it).
 
 ---
 
@@ -729,7 +730,7 @@ The Double Ratchet retains message keys so authenticated messages can be decrypt
 ### Phase 2 — High Priority (Within First Sprint Post-Launch)
 
 6. ~~**T-08:** Require JWT verification in WebSocket `register` message.~~ (Mitigated via JWT verification in WS register)
-7. ~~**T-05 (partial):** Add rate limiting to signup, key upload, UDP, and WS emergency endpoints.~~ (Mitigated: `express-rate-limit` on signup/key endpoints; `RateBucket` on UDP + WS emergency)
+7. ~~**T-05 (partial):** Add rate limiting to signup, key upload, UDP, and WS emergency endpoints.~~ (Mitigated: `express-rate-limit` on signup/key endpoints; `RateBucket` on UDP + WS emergency; plus client-side per-peer rate limiting on incoming WebSocket `message`/`x3dh_init` events in `app.js`)
 7b. **T-05 (remaining):** Add WebSocket connection limits per IP.
 8. **T-10:** Use `HttpOnly` cookies for JWT; use non-extractable Web Crypto keys.
 9. ~~**T-11:** Add CSP headers; audit all `innerHTML` usage.~~ (Mitigated via Express & Caddy CSP headers, DOM sanitization, safe ID lookups)
@@ -750,7 +751,7 @@ The Double Ratchet retains message keys so authenticated messages can be decrypt
 ---
 
 *Generated: 2026-06-30*
-*Last Updated: 2026-12-23 — added T-26 and updated T-08 (JWT-authenticated WS register), T-09 (Caddy TLS reverse proxy), T-11 (CSP & DOM write sanitization), T-14 (per-recipient mailbox cap & 7-day TTL), and T-20*
+*Last Updated: 2026-12-23 — added T-26 and updated T-08 (JWT-authenticated WS register), T-09 (Caddy TLS reverse proxy), T-11 (CSP & DOM write sanitization), T-14 (per-recipient mailbox cap & 7-day TTL), and T-20; updated T-05 (client-side per-peer rate limiting on WebSocket `message`/`x3dh_init` events)*
 
 ## Security Disclaimer
 
