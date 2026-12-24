@@ -95,7 +95,7 @@ It's a final-year project built as a deep, from-first-principles exploration of 
 
 - **Contact Management** — add by USID, remove, search, duplicate auto-cleanup
 
-- **Rate Limiting** — per-IP rate limits on signup and key upload endpoints (`express-rate-limit` v8)
+- **Rate Limiting** — per-IP rate limits on signup and key upload endpoints (`express-rate-limit` v8); per-peer rate limits on incoming WebSocket `message` and `x3dh_init` events enforced client-side before any cryptographic or session work
 
 - **Interactive Simulator** — a browser-based "How Halonyx Works" explainer that walks through X3DH and the Double Ratchet step by step
 
@@ -422,8 +422,8 @@ All authenticated routes require `Authorization: Bearer <token>`. Rate-limited e
 | --- | --- | --- |
 | `register` | Client → Server | Authenticate WS session with USID |
 | `registered` | Server → Client | Identity confirmed; offline mailbox flushed |
-| `message` | Bidirectional | Encrypted message payload; unencrypted payloads are rejected server-side |
-| `x3dh_init` | Bidirectional | Relay X3DH handshake packet to recipient |
+| `message` | Bidirectional | Encrypted message payload; unencrypted payloads are rejected server-side; per-peer rate limit (30/10 s) enforced client-side before decryption |
+| `x3dh_init` | Bidirectional | Relay X3DH handshake packet to recipient; per-peer rate limit (8/60 s) enforced client-side before handshake |
 | `queued` | Server → Client | Recipient offline — message stored in mailbox |
 | `emergency_broadcast` | Client → Server | UDP-bridged system-wide alert |
 | `error` | Server → Client | Auth or routing failure |
