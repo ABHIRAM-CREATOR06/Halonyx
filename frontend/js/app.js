@@ -90,6 +90,85 @@ const pendingX3dhHandshakes = new Map();
 const pendingManualSessionResets = new Set();
 const sessionRecoveryRequests = new Map();
 const outgoingSessionIds = new Map();
+// Peers whose pending (pre-session) messages are being replayed after a
+// handshake completes. Replays of already-accepted frames are exempt from
+// rate limiting so normal delivery is not broken by the window that bounded
+// the original flood.
+const replayingMessages = new Set();
+
+// ─────────────────────────────────────────
+// Per-peer WebSocket rate limiting
+// ─────────────────────────────────────────
+// Expensive cryptographic/session work (Double Ratchet decrypt, X3DH
+// acceptSession, X3DH key generation) runs on the client in response to
+// incoming `message` and `x3dh_init` frames. A malicious peer can flood the
+// WebSocket with invalid or repeated frames to consume client CPU. Bound each
+// peer independently with a fixed-window counter so legitimate bursts are
+// allowed but floods are dropped before any crypto work.
+//
+// Limits are generous for normal conversation (bursty direct and group
+// messaging) while capping an attacker to a small number of expensive
+// operations per window per peer. Separate buckets per (peer, event type) so
+// a burst of x3dh_inits does not consume the message budget and vice versa.
+//
+// Rejected events are dropped silently: no message content, key, token, or
+// session material is logged. Only a truncated peer prefix and event type are
+// recorded for observability.
+const RATE_WINDOW_MS = 10 * 1000; // 10 s fixed window
+const RATE_MAX_MESSAGE_PER_WINDOW = 30;      // per peer (chat is bursty)
+const RATE_MAX_X3DH_INIT_PER_WINDOW = 8;     // per peer (X3DH is expensive)
+
+// Key: `${peerUsid}|${eventType}` → { count, windowStart }
+const peerRateState = new Map();
+
+function peerRateKey(peerUsid, eventType) {
+  return `${String(peerUsid)}|${eventType}`;
+}
+
+/**
+ * Decide whether an incoming WebSocket event from a peer may proceed.
+ *
+ * Returns `true` when the event is rate-limited and must be dropped *before*
+ * any cryptographic or session work; `false` when it is allowed.
+ *
+ * @param {string} peerUsid   sender USID (never logged in full)
+ * @param {string} eventType  "message" | "x3dh_init"
+ * @param {number} [now]      clock override in ms (defaults to Date.now)
+ * @returns {boolean}
+ */
+function isPeerRateLimited(peerUsid, eventType, now = Date.now()) {
+  const maxHits = eventType === "x3dh_init"
+    ? RATE_MAX_X3DH_INIT_PER_WINDOW
+    : RATE_MAX_MESSAGE_PER_WINDOW;
+  const key = peerRateKey(peerUsid, eventType);
+  const entry = peerRateState.get(key);
+
+  if (!entry || now - entry.windowStart >= RATE_WINDOW_MS) {
+    // First hit in this window (or a new window): reset the counter.
+    peerRateState.set(key, { count: 1, windowStart: now });
+    return false;
+  }
+
+  entry.count += 1;
+  return entry.count > maxHits;
+}
+
+/**
+ * Snapshot current per-peer rate state for diagnostics. Keys are truncated
+ * peer prefixes; no message contents, keys, or tokens are included.
+ * @returns {Object}
+ */
+function peerRateSnapshot() {
+  const snapshot = {};
+  for (const [key, entry] of peerRateState) {
+    const [peer, type] = key.split("|");
+    snapshot[`${String(peer).substring(0, 8)}:${type}`] = {
+      hits: entry.count,
+      windowMs: RATE_WINDOW_MS,
+    };
+  }
+  return snapshot;
+}
 
 function professionalMarkdownEnabled() {
   return !!(window.HalonyxMarkdownToolbar && window.HalonyxMarkdownToolbar.getProfessionalMode && window.HalonyxMarkdownToolbar.getProfessionalMode());
@@ -941,6 +1020,23 @@ async function handleWSMessage(data) {
     case "message": {
       const { from, encrypted, content, timestamp } = data;
 
+      // Per-peer rate limit before any cryptographic or session work. Dropped
+      // frames are never decrypted, never queued, and never trigger session
+      // recovery. Replays of already-accepted pending messages are exempt.
+      if (
+        from &&
+        !replayingMessages.has(from) &&
+        isPeerRateLimited(from, "message")
+      ) {
+        console.warn(
+          `[WS] Rate-limited incoming message from peer ${String(from).substring(
+            0,
+            8,
+          )}… (dropped before decryption)`,
+        );
+        break;
+      }
+
       if (encrypted && !signalProtocol.hasSession(from)) {
         const pending = pendingEncryptedMessages.get(from) || [];
         pending.push(data);
@@ -1059,6 +1155,18 @@ async function handleWSMessage(data) {
       const { from } = data;
       if (!from) break;
 
+      // Per-peer rate limit before any cryptographic or session work. Dropped
+      // inits never trigger an X3DH handshake.
+      if (isPeerRateLimited(from, "x3dh_init")) {
+        console.warn(
+          `[WS] Rate-limited incoming x3dh_init from peer ${String(from).substring(
+            0,
+            8,
+          )}… (dropped before handshake)`,
+        );
+        break;
+      }
+
       const activeHandshake = pendingX3dhHandshakes.get(from);
       if (activeHandshake) {
         await activeHandshake;
@@ -1117,10 +1225,17 @@ async function handleWSMessage(data) {
         console.log(`[E2EE] Session accepted from ${from.substring(0, 12)}`);
 
         // Decrypt messages that arrived while the asynchronous X3DH setup ran.
-        const pending = pendingEncryptedMessages.get(from) || [];
-        pendingEncryptedMessages.delete(from);
-        for (const pendingMessage of pending) {
-          await handleWSMessage(pendingMessage);
+        // Replays of already-accepted frames are exempt from rate limiting so
+        // normal delivery is not broken by the window that bounded the flood.
+        replayingMessages.add(from);
+        try {
+          const pending = pendingEncryptedMessages.get(from) || [];
+          pendingEncryptedMessages.delete(from);
+          for (const pendingMessage of pending) {
+            await handleWSMessage(pendingMessage);
+          }
+        } finally {
+          replayingMessages.delete(from);
         }
       } catch (e) {
         console.error("[E2EE] acceptSession failed", e);
