@@ -185,17 +185,17 @@ Added a per-peer fixed-window rate limiter in `frontend/js/app.js`, enforced ins
 | Field | Value |
 |-------|-------|
 | **Severity** | Medium |
-| **Status** | Open |
-| **Files** | `frontend/js/app.js:852` |
+| **Status** | Fixed |
+| **Files** | `frontend/js/app.js` (`recoverSession`, `markSessionEstablished`, `resetSecureSession`) |
 
 #### Description
 
-`recoverSession()` deduplicates concurrent recovery by peer (`sessionRecoveryRequests` Map) but has no:
+`recoverSession()` deduplicates concurrent recovery by peer (`sessionRecoveryRequests` Map) but had no:
 - Cooldown period between recovery attempts
 - Maximum attempt count
 - Exponential backoff
 
-After the deduplicated promise resolves, a new invalid message can immediately trigger another recovery.
+After the deduplicated promise resolves, a new invalid message could immediately trigger another recovery.
 
 #### Attack scenario
 
@@ -204,9 +204,20 @@ After the deduplicated promise resolves, a new invalid message can immediately t
 3. `recoverSession()` calls `startX3dhSession()`, which generates new X25519 key pairs and sends `x3dh_init` over WebSocket.
 4. This causes unnecessary key generation, network traffic, and session churn.
 
-#### Recommended fix
+#### Implemented fix
 
-Add a per-peer recovery cooldown (e.g., 30 seconds) and a maximum attempt counter. After exceeding the limit, require manual user intervention (e.g., "Refresh session" button) before allowing another recovery.
+Added per-peer recovery throttling in `frontend/js/app.js`, enforced inside `recoverSession()` before `startX3dhSession()` runs:
+
+- Separate fixed-window bucket per peer for recovery attempts: **3 attempts per 60 s per peer**, with a **10 s cooldown** between attempts within the window.
+- The attempt counter increments on every recovery attempt (success or failure); once the limit is reached, automatic recovery is **suppressed** until the window expires or the user intervenes.
+- A successful handshake (`markSessionEstablished`) resets the counter, so legitimate recovery remains available when genuinely needed and successful handshakes are not penalized.
+- **Manual intervention unblocks:** the "Reset secure session" button (`resetSecureSession`) clears the recovery block, letting the user force a fresh handshake after the limit is reached.
+- Concurrent in-flight recovery remains deduplicated by `sessionRecoveryRequests` (unchanged).
+- Suppressed recoveries are logged with only a truncated peer prefix (8 chars) and the reason (`cooldown` / `limit`) — no message content, keys, tokens, or session material.
+
+#### Tests
+
+`tests/recovery_throttle.test.js` — 12 tests covering limit boundaries, cooldown enforcement, window expiry/reset, per-peer isolation, successful-handshake reset, snapshot non-sensitivity, in-flight deduplication, cooldown blocking of repeated recoveries, limit enforcement, and manual reset unblock.
 
 ---
 
@@ -292,7 +303,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 |---|---------------|----------|
 | H-1 | Bound skipped-key storage and per-chain derivation work (O-1 / T-26) | Implemented: 2000-entry oldest-first eviction, seven-day expiry, 1000 per-chain gap limit |
 | H-2 | Add per-peer WebSocket message rate limiting (O-2) | High |
-| H-3 | Add recovery cooldown and max attempts (O-3) | Medium |
+| H-3 | Add recovery cooldown and max attempts (O-3) | Implemented: per-peer 3-attempt/60s window with 10s cooldown; successful handshake resets counter; manual "Reset secure session" unblocks |
 | H-4 | Add session generation/integrity check on persisted state restore (O-5) | Medium |
 | H-5 | Generic cryptographic error messages (O-6) | Low |
 | H-6 | Add `Rejected` error classification for auth failures vs. malformed messages (distinguish attack types) | Medium |
@@ -306,7 +317,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 | T-1 | Complete full security audit report (5 confirmed findings from run-1 already exist in `security-audit/run-1/`) | Pending |
 | T-2 | Implement O-1 (skipped-keys cap) | Complete |
 | T-3 | Implement O-2 (WebSocket rate limiting) | Complete |
-| T-4 | Implement O-3 (recovery cooldown) | Open |
+| T-4 | Implement O-3 (recovery cooldown) | Complete |
 | T-5 | Implement O-4 (tie-break hardening) | Open |
 | T-6 | Implement O-5 (persisted state integrity) | Open |
 | T-7 | Implement O-6 (generic error messages) | Open |
@@ -319,6 +330,6 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 | File | Role |
 |------|------|
 | `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1 and O-1 fixed**, O-6 open |
-| `frontend/js/app.js` | WebSocket message handling — **F-2 and O-2 fixed**, O-3, O-4 open |
+| `frontend/js/app.js` | WebSocket message handling — **F-2, O-2 and O-3 fixed**, O-4 open |
 | `protocol/signal_protocol.js` | Protocol coordinator — version 2 counters/AAD and version 4 session loading |
 | `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |
