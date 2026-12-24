@@ -931,6 +931,11 @@ async function resetSecureSession(peerUsid = currentChatUsid) {
     return;
   }
 
+  // Manual intervention (user clicked "Reset secure session") clears any
+  // recovery block so the user can force a fresh handshake after the limit
+  // has been reached.
+  resetRecoveryAttempts(peerUsid);
+
   if (signalProtocol.hasSession(peerUsid)) {
     if (!window.confirm("Clear this local secure session? The other person must clear theirs too before either of you starts a new session.")) return;
     try {
@@ -969,11 +974,125 @@ function markSessionEstablished(peerUsid) {
   outgoingSessionIds.delete(peerUsid);
   pendingManualSessionResets.delete(peerUsid);
   establishedSessions.add(peerUsid);
+  // A successful handshake means recovery is no longer needed for this peer;
+  // reset the attempt counter so legitimate recovery remains available later.
+  resetRecoveryAttempts(peerUsid);
+}
+
+// ─────────────────────────────────────────
+// Per-peer session recovery throttling (O-3 / H-3)
+// ─────────────────────────────────────────
+// recoverSession() deduplicates concurrent in-flight recovery attempts per
+// peer (sessionRecoveryRequests Map) but previously had no cooldown, no
+// maximum-attempt bound, and no backoff. A malicious peer sending invalid
+// encrypted messages could therefore trigger repeated X3DH key generation,
+// x3dh_init network traffic, and session churn.
+//
+// State is keyed by peer USID. Each automatic recovery attempt increments the
+// per-peer counter within a fixed window; a cooldown separates attempts. Once
+// the limit is reached, automatic recovery is suppressed until the user
+// manually refreshes the session (e.g. the "Reset secure session" button).
+// A successful handshake (markSessionEstablished) resets the counter so
+// legitimate recovery remains available when genuinely needed.
+//
+// Suppressed recoveries are logged with only a truncated peer prefix and the
+// reason — no message content, keys, tokens, or session material.
+const RECOVERY_WINDOW_MS = 60 * 1000;       // 1 minute window
+const RECOVERY_MAX_ATTEMPTS = 3;             // max auto-recoveries per window
+const RECOVERY_COOLDOWN_MS = 10 * 1000;      // 10s cooldown between attempts
+
+// Key: peerUsid → { count, windowStart, lastAttemptAt, blocked }
+const recoveryAttemptState = new Map();
+
+function recoveryAttemptKey(peerUsid) {
+  return String(peerUsid);
+}
+
+/**
+ * Decide whether an automatic session recovery may proceed for a peer.
+ *
+ * Returns { allowed, reason }:
+ *   allowed: true  — counter incremented; recovery may proceed.
+ *   allowed: false — suppressed; reason is "cooldown" or "limit".
+ *
+ * @param {string} peerUsid
+ * @param {number} [now]  clock override in ms (defaults to Date.now)
+ * @returns {{allowed: boolean, reason: string}}
+ */
+function canAttemptRecovery(peerUsid, now = Date.now()) {
+  const key = recoveryAttemptKey(peerUsid);
+  const entry = recoveryAttemptState.get(key);
+
+  if (!entry || now - entry.windowStart >= RECOVERY_WINDOW_MS) {
+    recoveryAttemptState.set(key, { count: 1, windowStart: now, lastAttemptAt: now, blocked: false });
+    return { allowed: true, reason: "ok" };
+  }
+
+  if (entry.blocked) {
+    return { allowed: false, reason: "limit" };
+  }
+
+  // Enforce a cooldown between attempts within the window.
+  if (entry.lastAttemptAt !== undefined && now - entry.lastAttemptAt < RECOVERY_COOLDOWN_MS) {
+    return { allowed: false, reason: "cooldown" };
+  }
+
+  entry.count += 1;
+  entry.lastAttemptAt = now;
+
+  if (entry.count > RECOVERY_MAX_ATTEMPTS) {
+    entry.blocked = true;
+    return { allowed: false, reason: "limit" };
+  }
+
+  return { allowed: true, reason: "ok" };
+}
+
+/**
+ * Record that a recovery handshake succeeded for a peer. Resets the per-peer
+ * counter so legitimate recovery remains available later.
+ * @param {string} peerUsid
+ */
+function resetRecoveryAttempts(peerUsid) {
+  recoveryAttemptState.delete(peerUsid);
+}
+
+/**
+ * Snapshot recovery throttling state for diagnostics. Keys are truncated peer
+ * prefixes; no session material is included.
+ * @returns {Object}
+ */
+function recoveryAttemptSnapshot() {
+  const snapshot = {};
+  for (const [peer, entry] of recoveryAttemptState) {
+    snapshot[`${String(peer).substring(0, 8)}`] = {
+      attempts: entry.count,
+      blocked: entry.blocked,
+      windowMs: RECOVERY_WINDOW_MS,
+      cooldownMs: RECOVERY_COOLDOWN_MS,
+    };
+  }
+  return snapshot;
 }
 
 async function recoverSession(peerUsid) {
   if (sessionRecoveryRequests.has(peerUsid)) {
     return sessionRecoveryRequests.get(peerUsid);
+  }
+
+  // O-3 / H-3: bound automatic recovery attempts per peer. Suppressed
+  // recoveries are not retried automatically; the user must manually refresh
+  // the session (e.g. "Reset secure session" button) after the limit is
+  // reached or the cooldown expires.
+  const { allowed, reason } = canAttemptRecovery(peerUsid);
+  if (!allowed) {
+    console.warn(
+      `[E2EE] Session recovery suppressed for peer ${String(peerUsid).substring(
+        0,
+        8,
+      )}… (${reason})`,
+    );
+    return Promise.resolve();
   }
 
   const recovery = (async () => {
