@@ -11,6 +11,10 @@ Halonyx's file-safety and peer-to-peer transfer features build on the work of th
 | [npm](https://www.npmjs.com/) | Installs and locks the YARA-X dependency so builds use the pinned scanner version. |
 | Cloudflare Security Suite | Provided the methodology used to structure Halonyx's six-phase security audit. See the [security audit report](specification_docs/audit.md). |
 
+## Community
+
+Thank you to the [r/askprivacy](https://www.reddit.com/r/askprivacy/), [r/AskNetsec](https://www.reddit.com/r/AskNetsec/), and [r/DigitalPrivacy](https://www.reddit.com/r/DigitalPrivacy/) communities on Reddit for their review and analysis of Halonyx's endpoint threat model, including the Plaintext Exposure Surface assessment.
+
 Halonyx also uses browser APIs such as Web Workers, `createImageBitmap`, and Blob URLs to inspect raster images off the page thread and offer downloads only after an explicit user action.
 
 The pinned ruleset details and limitations are documented in [`frontend/security/ruleset.json`](frontend/security/ruleset.json).
