@@ -32,6 +32,10 @@ This document identifies and analyzes data threats applicable to the Halonyx sec
 | Group metadata & membership | Client `localStorage` / inside envelope | **High** | Group IDs, member lists, and names; kept client-side inside encrypted Signal envelopes; server blind |
 | Sensitive credentials & PII | Client memory (pre-encryption) | **Critical** | API tokens, private keys, credit cards scanned and blocked by client DLP before envelope sealing |
 | Third-party dependency code | `node_modules` | **Medium–High** | Transitive packages executing with full server/client privileges |
+| Decrypted message content | Browser memory, application state, rendered DOM | **Critical** | Plaintext exists on the recipient endpoint after successful decryption |
+| Notification content / previews | Browser notification APIs, operating-system notification center, synced devices | **High** | May expose message content outside the application window |
+| Browser profile and local application state | IndexedDB, `localStorage`, browser profile and backups | **High** | May contain authentication state, encrypted history, key objects, and trust-state records |
+| Endpoint observation interfaces | Accessibility APIs, screen capture, UI automation, local AI interfaces | **High** | Privileged or user-authorized endpoint features may observe rendered or otherwise exposed content |
 
 ---
 
@@ -685,6 +689,173 @@ The Double Ratchet retains message keys so authenticated messages can be decrypt
 **Status:** Mitigated with a delivery-availability tradeoff: sufficiently delayed messages may no longer decrypt.
 
 ---
+
+### 3.27 Threat T-27 — OS-Level AI Agents and Privileged Endpoint Interfaces
+
+**Category:** Endpoint Confidentiality / Information Disclosure  
+**STRIDE:** Information Disclosure  
+**Severity:** 🟠 High
+
+**Description:**
+End-to-end encryption protects message content while it is being transported and while it remains encrypted on the server. It does not prevent access to plaintext after the recipient's client decrypts and renders a message. Depending on the operating system, device configuration, permissions, and user authorization, endpoint features such as AI assistants, accessibility services, screen-reading interfaces, screen capture, and UI automation may observe content displayed by Halonyx or otherwise exposed to the application environment.
+
+This is an endpoint confidentiality risk, not a break of the underlying encryption. The presence of an AI feature does not by itself mean it can read every application. Actual access depends on the platform's permission model, the specific interface used, and whether the relevant component is trusted, authorized, or compromised. A sufficiently privileged or compromised operating system may still access plaintext that the application must display.
+
+**Attack Vector:** Local endpoint access through a privileged or user-authorized AI assistant, accessibility service, screen-capture interface, UI automation feature, compromised OS component, or another process with sufficient permissions.
+
+**Affected Components:** Decryption and message-rendering paths in `frontend/js/app.js`; browser DOM and JavaScript memory; operating-system accessibility and screen-capture interfaces; notification and background-state handling.
+
+**Impact:** Message content visible on the recipient's device may be summarized, extracted, captured, or exposed to another service or person even though network traffic and server-side mailbox contents remain encrypted.
+
+**Mitigation:**
+- ⚠️ **Not yet formally assessed.** Document which endpoint interfaces can observe Halonyx content on each supported platform.
+- Use generic notification content by default; do not include message bodies in notification payloads unless the user explicitly enables previews.
+- Minimize plaintext retention in JavaScript state and the DOM; avoid logging message content or decrypted payloads.
+- Conceal sensitive application content when the app enters a background or locked state where the platform and application type support it.
+- Provide session-locking and logout behavior that clears application-managed plaintext state.
+- For native clients, assess platform controls such as Android `FLAG_SECURE`; do not assume a browser-based client can enforce equivalent protection against OS-level capture.
+- Explain the limits of endpoint protections: a sufficiently privileged or compromised OS can access content that is displayed or processed on the device.
+
+**Status:** ⚠️ Not formally assessed. The protections above are proposed controls unless separately verified in the implementation.
+
+**Plaintext Exposure Surface (PES) assessment:**
+
+PES is a proposed analysis method for identifying where plaintext exists throughout the message lifecycle. It does not claim that every exposure can be eliminated; its purpose is to minimize, constrain, and test the locations where plaintext is handled.
+
+| Lifecycle stage | Expected plaintext exposure | Security consideration |
+|---|---|---|
+| Message composition | Browser input state / client memory | Avoid unnecessary copies and persistence |
+| Pre-encryption processing | JavaScript runtime / client-side DLP | Scan before encryption; do not log scanned secrets |
+| Encryption | Web Crypto input buffers and application state | Limit retention of plaintext inputs and outputs |
+| Network transmission | No plaintext should be transmitted | Verify that transport carries encrypted envelopes |
+| Server mailbox | No plaintext should be stored | Validate encrypted envelope structure server-side |
+| Recipient decryption | Browser memory / Web Crypto output | Plaintext necessarily exists on the recipient endpoint |
+| Message rendering | Application state and DOM | Minimize rendered copies and use safe rendering paths |
+| Notifications | Browser and OS notification subsystem | Use generic previews by default |
+| Background state | Browser and OS-managed process state | Conceal content where supported; define idle-lock behavior |
+| Session termination | Application-managed memory and persistent storage | Clear app state; do not claim guaranteed physical memory erasure |
+
+**Proposed PES checks:**
+- **PES-01 — Log review:** Confirm that application and server logs do not contain plaintext messages, credentials, or decrypted payloads.
+- **PES-02 — Mailbox review:** Confirm that offline mailbox records contain only validated encrypted envelopes.
+- **PES-03 — Notification review:** Confirm that notification payloads do not contain message bodies by default.
+- **PES-04 — Background review:** Verify content concealment behavior on each supported client/platform where such controls are available.
+- **PES-05 — Session termination review:** Verify that logout/session termination clears application-managed message state and pending plaintext references.
+- **PES-06 — Persistence review:** Check that decrypted message content is not written to unintended browser storage, caches, diagnostics, or crash reports.
+- **PES-07 — Rendering review:** Test message rendering and other untrusted-content paths for XSS and unintended plaintext exposure.
+
+**PES Status:** Proposed assessment framework. These checks must be run and recorded before describing the corresponding controls as implemented or verified.
+
+---
+
+### 3.28 Threat T-28 — Browser Extensions and Injected Same-Origin Scripts
+
+**Category:** Endpoint Security / Information Disclosure  
+**STRIDE:** Information Disclosure, Tampering, Elevation of Privilege  
+**Severity:** 🟠 High
+
+**Description:**
+Browser extensions with sufficiently broad permissions, injected scripts, compromised dependencies, or successful same-origin script execution may observe decrypted message content while it is being processed or rendered. Non-exportable Web Crypto keys reduce the ability to extract key material, but they do not prevent JavaScript running in the application's trusted origin from invoking permitted cryptographic operations or reading plaintext returned by decryption.
+
+This threat is related to the XSS exposure documented in T-11 and the client-side storage risks documented in T-10 and T-20, but focuses on the ability of an extension or injected script to observe plaintext in the active application context.
+
+**Attack Vector:** Malicious or compromised browser extension, compromised third-party script/dependency, or successful same-origin script injection.
+
+**Affected Components:** Browser execution context; `frontend/js/app.js`; Web Crypto API calls; message-rendering DOM; browser extension permission boundary.
+
+**Impact:** Decrypted messages may be read or exfiltrated from the active client. An attacker may also interfere with application behavior or suppress security warnings.
+
+**Mitigation:**
+- Keep third-party scripts and dependencies to the minimum required; review and pin dependency versions.
+- Continue CSP enforcement and DOM-write auditing under T-11; remove permissive script policies where feasible and compatible.
+- Avoid placing plaintext in global variables, debug output, or unnecessary long-lived application state.
+- Document the risk of extensions with broad site access and recommend reviewing extension permissions.
+- Test XSS and dependency-compromise scenarios, including whether injected same-origin code can access plaintext or invoke application crypto operations.
+
+**Status:** ⚡ Partially addressed by the CSP and DOM hardening described in T-11. Extension-level and compromised-dependency exposure has not been independently assessed.
+
+---
+
+### 3.29 Threat T-29 — Plaintext Persistence in Browser Memory, DOM, and Application State
+
+**Category:** Endpoint Confidentiality / Local Data Exposure  
+**STRIDE:** Information Disclosure  
+**Severity:** 🟠 High
+
+**Description:**
+Decrypted messages must exist in plaintext on the recipient endpoint to be displayed. Copies may remain in JavaScript objects, UI state, DOM nodes, browser-managed memory, debugging tools, crash diagnostics, or other application-managed caches after a message is no longer visible. Clearing a UI element does not guarantee immediate physical erasure from process memory because memory allocation and garbage collection are managed by the runtime.
+
+This threat concerns unintended persistence and excess copies of decrypted content. It is distinct from the encrypted-at-rest message-history control described in T-21.
+
+**Attack Vector:** Local device or browser-profile access, malicious extension, XSS, debugging/diagnostic access, or compromised endpoint software.
+
+**Affected Components:** `frontend/js/app.js`; message state and rendering functions; browser memory and DOM; diagnostics and crash-reporting paths.
+
+**Impact:** A person or process with sufficient access to the browser or device may recover message content after it has been removed from the visible conversation.
+
+**Mitigation:**
+- Minimize the number and lifetime of plaintext copies held in application-managed state.
+- Do not write decrypted content to console logs, telemetry, crash reports, or diagnostic records.
+- Clear message state and remove rendered message nodes on logout/session termination.
+- Review clipboard behavior and avoid copying plaintext automatically.
+- Define idle-lock and session-expiry behavior for unattended devices.
+- Document that JavaScript garbage collection does not guarantee secure physical memory erasure.
+
+**Status:** ⚠️ Not formally assessed. Application-level clearing and plaintext-retention behavior require verification.
+
+---
+
+### 3.30 Threat T-30 — Notification Preview and Notification-History Leakage
+
+**Category:** Endpoint Privacy / Information Disclosure  
+**STRIDE:** Information Disclosure  
+**Severity:** 🟠 High
+
+**Description:**
+If message bodies or identifying conversation details are included in notification payloads, they may be displayed outside the Halonyx application. Depending on device and account settings, previews may appear on lock screens, desktop notification centers, wearable devices, or synchronized notification histories. These surfaces may be visible to people or services that do not have access to the unlocked Halonyx application.
+
+**Attack Vector:** Physical observation of a device, access to notification history, paired wearable or desktop device, or an endpoint service that receives notification content.
+
+**Affected Components:** Browser notification APIs; notification payload construction in the frontend; operating-system notification center and connected devices.
+
+**Impact:** Disclosure of message content or conversation metadata without compromising the E2EE transport or server storage.
+
+**Mitigation:**
+- Use generic notification text by default and exclude message bodies from notification payloads.
+- If previews are supported, make them an explicit user-controlled setting with a clear privacy warning.
+- Review notification behavior on each supported browser and operating system.
+- Ensure logout and account-switching flows do not leave stale conversation content in application-generated notifications where cancellation is supported.
+
+**Status:** ⚠️ Not formally assessed. Generic-by-default notification behavior is a proposed mitigation until verified.
+
+---
+
+### 3.31 Threat T-31 — Browser Profile, Local Backup, and Persistent Session Exposure
+
+**Category:** Local Storage / Endpoint Confidentiality  
+**STRIDE:** Information Disclosure, Spoofing  
+**Severity:** 🟠 High
+
+**Description:**
+Browser profiles and local backups may retain application data such as IndexedDB records, `localStorage` values, encrypted message history, authentication tokens, and trust-state records. A person or process with access to the browser profile, device backups, or a synchronized browser environment may obtain these records or use a still-valid session. Encryption of message history at rest, as described in T-21, does not by itself protect authentication credentials or prevent use of an active session.
+
+**Attack Vector:** Physical device access, malware, browser-profile extraction, backup exposure, browser synchronization compromise, or access to a shared operating-system account.
+
+**Affected Components:** Browser profile storage; IndexedDB; `localStorage`; session/token handling; encrypted local message history.
+
+**Impact:** Exposure of persistent application data or unauthorized use of a session, potentially allowing an attacker to access account functionality without breaking message encryption.
+
+**Mitigation:**
+- Define retention and deletion behavior for local application data and expired sessions.
+- Provide a clear logout/session-revocation path and verify that revoked sessions are rejected server-side.
+- Review which authentication values must persist in browser storage and reduce their lifetime and exposure where feasible.
+- Document browser-profile and device-backup risks for self-hosted users.
+- For future native clients, assess platform-provided secure storage rather than assuming browser storage has equivalent protections.
+
+**Status:** ⚡ Partially addressed by encrypted local message history under T-21. Browser-profile, backup, and persistent-session exposure requires further assessment.
+
+---
+
 ## 4. Threat Summary Matrix
 
 | ID | Threat | Severity | Component | Status |
@@ -713,6 +884,11 @@ The Double Ratchet retains message keys so authenticated messages can be decrypt
 | T-22 | Group Metadata Leakage & Cross-Session Compromise | 🟠 High | `groups.js`, `envelope.js` | ✅ Mitigated |
 | T-23 | Accidental Credential Exfiltration & Data Loss (DLP Bypass) | 🟠 High | `dlp.js`, `app.js` | ✅ Mitigated |
 | T-26 | Skipped ratchet key exhaustion and delayed message loss | Medium | `protocol/` | Mitigated with bounded delayed-message availability |
+| T-27 | OS-level AI agents and privileged endpoint interfaces | 🟠 High | Browser / endpoint interfaces | ⚠️ Not formally assessed |
+| T-28 | Browser extensions and injected same-origin scripts | 🟠 High | Browser execution context | ⚡ Partially addressed; not independently assessed |
+| T-29 | Plaintext persistence in browser memory, DOM, and application state | 🟠 High | `app.js`, DOM, browser memory | ⚠️ Not formally assessed |
+| T-30 | Notification preview and notification-history leakage | 🟠 High | Browser / OS notifications | ⚠️ Not formally assessed |
+| T-31 | Browser profile, local backup, and persistent session exposure | 🟠 High | Browser profile / local storage | ⚡ Partially addressed; further assessment required |
 
 
 ---
@@ -748,10 +924,17 @@ The Double Ratchet retains message keys so authenticated messages can be decrypt
 17. **T-12:** Investigate ephemeral routing tokens to reduce metadata linkability.
 18. **T-18 (remaining):** Plan and test the three breaking-change dependency upgrades (`sqlite3` → 6.0.1, `webtorrent` → latest major, `nodemailer` → 9.0.3) as a deliberate migration.
 19. **T-19:** Add an `Origin` allowlist check to the WebSocket upgrade handler.
+
+20. **T-27:** Assess OS-level AI, accessibility, screen-capture, and UI-automation exposure on supported platforms; record platform-specific limits and test results.
+21. **T-28:** Review extension permissions, third-party scripts, dependency exposure, and same-origin plaintext access paths.
+22. **T-29:** Audit plaintext lifetime in application state, DOM, logs, diagnostics, and session termination behavior.
+23. **T-30:** Verify generic notification content by default and document preview controls on supported platforms.
+24. **T-31:** Review browser-profile persistence, local backups, token lifetime, logout, and server-side session revocation.
+25. **PES:** Run and record PES-01 through PES-07 checks before marking endpoint confidentiality controls as verified.
 ---
 
 *Generated: 2026-06-30*
-*Last Updated: 2026-12-23 — added T-26 and updated T-08 (JWT-authenticated WS register), T-09 (Caddy TLS reverse proxy), T-11 (CSP & DOM write sanitization), T-14 (per-recipient mailbox cap & 7-day TTL), and T-20; updated T-05 (client-side per-peer rate limiting on WebSocket `message`/`x3dh_init` events)*
+*Last Updated: 2026-12-27 — added T-27 through T-31 for endpoint plaintext exposure, OS-level AI and privileged interfaces, browser extensions, notification previews, and browser-profile persistence; added the proposed Plaintext Exposure Surface (PES) assessment and checks. Existing threat numbering and top-level document structure retained.*
 
 ## Security Disclaimer
 
