@@ -13,7 +13,7 @@ Halonyx's file-safety and peer-to-peer transfer features build on the work of th
 
 ## Community
 
-Thank you to the [r/askprivacy](https://www.reddit.com/r/askprivacy/), [r/AskNetsec](https://www.reddit.com/r/AskNetsec/), and [r/DigitalPrivacy](https://www.reddit.com/r/DigitalPrivacy/) communities who helped us with suggestions.
+Thank you to the [r/crypto](https://www.reddit.com/r/crypto/), [r/privacy](https://www.reddit.com/r/privacy/), [r/askprivacy](https://www.reddit.com/r/askprivacy/), [r/AskNetsec](https://www.reddit.com/r/AskNetsec/), [r/netsec](https://www.reddit.com/r/netsec/), and [r/DigitalPrivacy](https://www.reddit.com/r/DigitalPrivacy/) communities who helped us with suggestions. The cryptographic principles and review techniques were discussed with a teammate and informed by community feedback.
 
 Halonyx also uses browser APIs such as Web Workers, `createImageBitmap`, and Blob URLs to inspect raster images off the page thread and offer downloads only after an explicit user action.
 
