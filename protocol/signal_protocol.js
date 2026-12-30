@@ -342,18 +342,15 @@ class SignalProtocol {
     const valid = await this.crypto.verifyEd25519(theirSpkPublicBytes, theirSpkSignature, theirSigningPublic);
     if (!valid) throw new Error('[Signal] Peer SPK signature invalid — rejecting session');
 
-    // Look up one-time prekey if initiator used DH4
+    // Look up one-time prekey if initiator used DH4 (consume only after session succeeds)
     let myOpkPrivate = null;
+    let opkIdx = -1;
     const opkState = (await this.idb.loadOpkState()) || { count: 0, keys: [], lastKeyId: 0 };
     this._validateOpkState(opkState);
     if (msg.opkId !== undefined && msg.opkId !== null && Array.isArray(opkState.keys)) {
-      const idx = opkState.keys.findIndex((k) => k.id === msg.opkId);
-      if (idx !== -1) {
-        myOpkPrivate = opkState.keys[idx].privateKey;
-        opkState.keys.splice(idx, 1);
-        opkState.count = opkState.keys.length;
-        await this.idb.saveOpkState(opkState);
-        this.replenishPreKeysIfNecessary();
+      opkIdx = opkState.keys.findIndex((k) => k.id === msg.opkId);
+      if (opkIdx !== -1) {
+        myOpkPrivate = opkState.keys[opkIdx].privateKey;
       }
     }
     if (msg.opkId !== undefined && msg.opkId !== null && !myOpkPrivate) {
@@ -388,6 +385,13 @@ class SignalProtocol {
     this.sessions.set(peerUsid, dr);
     this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: theirIdentityPublicBytes });
     await this.idb.saveSession(peerUsid, dr.getState());
+
+    if (opkIdx !== -1) {
+      opkState.keys.splice(opkIdx, 1);
+      opkState.count = opkState.keys.length;
+      await this.idb.saveOpkState(opkState);
+      this.replenishPreKeysIfNecessary();
+    }
 
     console.log(`[Signal] Accepted session from ${peerUsid.substring(0,12)}… (${myOpkPrivate ? '4-DH' : '3-DH fallback'})`);
 
