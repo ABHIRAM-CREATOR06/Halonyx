@@ -167,7 +167,7 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT OR IGNORE INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [existingHashedUsid, publicKeyBundle],
               () => {
-                const jwtToken = jwt.sign({ userId: row.id, hashedUsid: existingHashedUsid }, JWT_SECRET);
+                const jwtToken = jwt.sign({ userId: row.id, hashedUsid: existingHashedUsid }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '24h' });
                 res.json({
                   message: "Identity re-verified",
                   usid: existingHashedUsid,
@@ -192,7 +192,7 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [hashed, publicKeyBundle],
               function () {
-                const jwtToken = jwt.sign({ userId, hashedUsid: hashed }, JWT_SECRET);
+                const jwtToken = jwt.sign({ userId, hashedUsid: hashed }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '24h' });
                 res.json({ message: "Account created", usid: hashed, token: jwtToken });
               },
             );
@@ -222,7 +222,7 @@ app.post("/connect", (req, res) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
-        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '24h' });
         res.json({
           message: "Connected successfully",
           usid: row.hashed_usid,
@@ -240,7 +240,7 @@ app.post("/connect", (req, res) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
-        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '24h' });
         res.json({
           message: "Connected successfully",
           usid: row.hashed_usid,
