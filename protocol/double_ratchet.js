@@ -13,6 +13,7 @@ class DoubleRatchet {
     this.Ns = 0; this.Nr = 0; this.PN = 0;
     this.skippedKeys = new Map();
     this._decryptQueue = Promise.resolve();
+    this._encryptQueue = Promise.resolve();
     this._ratchetInfo = new TextEncoder().encode('HalonyxRatchet');
   }
 
@@ -70,6 +71,11 @@ class DoubleRatchet {
   }
 
   async encrypt(plaintext) {
+    const run = () => this._encryptSerialized(plaintext);
+    const result = this._encryptQueue.then(run, run); this._encryptQueue = result.catch(() => {}); return result;
+  }
+
+  async _encryptSerialized(plaintext) {
     if (!this.sendingChainKey && this._pendingRemoteKey) {
       const remote = this._pendingRemoteKey;
       const [r, recv] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
