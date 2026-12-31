@@ -1326,9 +1326,7 @@ async function handleWSMessage(data) {
       // No usable local session, or we lost the tie-break: accept the peer's
       // X3DH init to establish (or re-establish) a converged session.
       const handshake = (async () => {
-        // Only close an existing local session when we are actually going to
-        // replace it with the peer's fresh X3DH init.
-        if (signalProtocol.hasSession(from)) await signalProtocol.closeSession(from);
+        // Keep the existing local session intact if acceptSession fails.
         const result = await signalProtocol.acceptSession(from, data);
         if (result && result.status === "existing") {
           // acceptSession kept its local session; do not count this as a
