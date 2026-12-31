@@ -621,14 +621,11 @@ Halonyx/
 
 - [ ] Independent security review of the custom Signal Protocol implementation and remediation of findings
 - [ ] Browser-level tests for direct messages, groups, threads, markdown rendering, and Aegisus warnings
-- [ ] Local message search with history retention, export, and clear controls
 - [ ] Threat indicator source and expiry fields, plus local watchlist import/export
 - [ ] Define privacy-preserving delivery status semantics beyond queued messages
-- [ ] Safety number QR code scan
 - [ ] Evaluate a hybrid post-quantum key exchange for future protocol versions
 - [ ] Multi-device session sync
 - [ ] Design user-controlled key and message recovery
-- [ ] Push notifications (Web Push / VAPID)
 - [ ] Screen reader support and broader keyboard accessibility
 
 ---
