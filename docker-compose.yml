@@ -32,6 +32,8 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - JWT_SECRET=${JWT_SECRET}
+      - UDP_SECRET=${UDP_SECRET}
     volumes:
       - halonyx-db-data:/app/backend/db
     healthcheck:
