@@ -226,7 +226,11 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT OR IGNORE INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [existingHashedUsid, publicKeyBundle],
               () => {
-                const jwtToken = jwt.sign({ userId: row.id, hashedUsid: existingHashedUsid }, JWT_SECRET);
+                const jwtToken = jwt.sign(
+                  { userId: row.id, hashedUsid: existingHashedUsid },
+                  JWT_SECRET,
+                  { expiresIn: "24h" }
+                );
                 res.json({
                   message: "Identity re-verified",
                   usid: existingHashedUsid,
@@ -251,7 +255,11 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [hashed, publicKeyBundle],
               function () {
-                const jwtToken = jwt.sign({ userId, hashedUsid: hashed }, JWT_SECRET);
+                const jwtToken = jwt.sign(
+                  { userId, hashedUsid: hashed },
+                  JWT_SECRET,
+                  { expiresIn: "24h" }
+                );
                 res.json({ message: "Account created", usid: hashed, token: jwtToken });
               },
             );
@@ -300,7 +308,11 @@ app.post("/connect", connectLimiter, (req, res) => {
             return res.status(401).json({ error: "Account has no password set; cannot claim" });
           if (!verifyPassword(password, row.password_hash))
             return res.status(401).json({ error: "Invalid password" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           return res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
@@ -314,7 +326,11 @@ app.post("/connect", connectLimiter, (req, res) => {
           if (err) return res.status(401).json({ error: "Invalid token" });
           if (decoded.hashedUsid !== row.hashed_usid)
             return res.status(403).json({ error: "Token does not match this account" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
@@ -354,7 +370,11 @@ app.post("/connect", connectLimiter, (req, res) => {
             return res.status(401).json({ error: "Account has no password set; cannot claim" });
           if (!verifyPassword(password, row.password_hash))
             return res.status(401).json({ error: "Invalid password" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           return res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
@@ -369,7 +389,11 @@ app.post("/connect", connectLimiter, (req, res) => {
           if (err) return res.status(401).json({ error: "Invalid token" });
           if (decoded.hashedUsid !== row.hashed_usid)
             return res.status(403).json({ error: "Token does not match this account" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
