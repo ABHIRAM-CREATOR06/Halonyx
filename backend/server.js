@@ -184,12 +184,14 @@ app.post("/signup", signupLimiter, (req, res) => {
       if (row) {
         console.log(`[Signup] Identity RE-ENTRY: ${emailValue}`);
         const existingHashedUsid = row.hashed_usid;
+        // An account with no password hash cannot be claimed via signup.
+        if (!row.password_hash)
+          return res.status(401).json({ error: "Account has no password set; cannot claim" });
         // If a password hash already exists, verify the provided password.
-        // If no hash exists yet (pre-migration accounts), allow setting it.
-        if (row.password_hash && !verifyPassword(password, row.password_hash))
+        if (!verifyPassword(password, row.password_hash))
           return res.status(401).json({ error: "Invalid password" });
         idDb.run(
-          "UPDATE users_metadata SET name = ?, password_hash = COALESCE(password_hash, ?) WHERE id = ?",
+          "UPDATE users_metadata SET name = ?, password_hash = ? WHERE id = ?",
           [name.trim(), passwordHash, row.id],
           (updateErr) => {
             if (updateErr)
@@ -262,7 +264,9 @@ app.post("/connect", (req, res) => {
         }
 
         if (password) {
-          if (!row.password_hash || !verifyPassword(password, row.password_hash))
+          if (!row.password_hash)
+            return res.status(401).json({ error: "Account has no password set; cannot claim" });
+          if (!verifyPassword(password, row.password_hash))
             return res.status(401).json({ error: "Invalid password" });
           const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
           return res.json({
@@ -308,7 +312,9 @@ app.post("/connect", (req, res) => {
         }
 
         if (password) {
-          if (!row.password_hash || !verifyPassword(password, row.password_hash))
+          if (!row.password_hash)
+            return res.status(401).json({ error: "Account has no password set; cannot claim" });
+          if (!verifyPassword(password, row.password_hash))
             return res.status(401).json({ error: "Invalid password" });
           const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
           return res.json({
