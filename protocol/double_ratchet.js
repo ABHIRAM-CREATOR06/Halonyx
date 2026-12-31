@@ -13,6 +13,10 @@ class DoubleRatchet {
     this.Ns = 0; this.Nr = 0; this.PN = 0;
     this.skippedKeys = new Map();
     this._decryptQueue = Promise.resolve();
+    // Per-session queue serializes encrypt() calls so concurrent encrypt() on
+    // the same session cannot interleave at the async _kdfChainKey() point and
+    // derive keys from the same chain-key state (which would corrupt the ratchet).
+    // Encrypt calls on different sessions are not serialized against each other.
     this._encryptQueue = Promise.resolve();
     this._ratchetInfo = new TextEncoder().encode('HalonyxRatchet');
   }
@@ -71,6 +75,10 @@ class DoubleRatchet {
   }
 
   async encrypt(plaintext) {
+    // Encrypt calls on the same session are serialized through _encryptQueue so
+    // concurrent calls cannot interleave at the async _kdfChainKey() point and
+    // derive keys from the same chain-key state (which would corrupt the ratchet).
+    // Encrypt calls on different sessions are not serialized against each other.
     const run = () => this._encryptSerialized(plaintext);
     const result = this._encryptQueue.then(run, run); this._encryptQueue = result.catch(() => {}); return result;
   }
