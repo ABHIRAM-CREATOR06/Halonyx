@@ -92,6 +92,7 @@ const dbReady = Promise.all([
 ])).then(applyProfileBioMigration).then(applyPasswordHashMigration);
 
 const crypto = require("crypto");
+const util = require("util");
 const JWT_SECRET_FILE = path.join(DB_DIR, ".jwt_secret");
 
 function getJwtSecret() {
@@ -103,25 +104,42 @@ function getJwtSecret() {
 }
 const JWT_SECRET = getJwtSecret();
 
+const scrypt = util.promisify(crypto.scrypt);
+
 // ─────────────────────────────────────────
 // Password hashing (proof of possession for /signup and /connect)
-// Uses crypto.scryptSync with a per-password random 16-byte salt.
-// Stored format: base64(salt):base64(hash)
+// Uses crypto.scrypt (async, via promisify) with a per-password random
+// 16-byte salt. Stored format: base64(salt):base64(hash)
 // ─────────────────────────────────────────
-function hashPassword(password) {
+async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(password, salt, 64);
+  const hash = await scrypt(password, salt, 64);
   return salt.toString("base64") + ":" + hash.toString("base64");
 }
 
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   const sep = stored.lastIndexOf(":");
   if (sep <= 0) return false;
   const salt = Buffer.from(stored.substring(0, sep), "base64");
   const storedHash = Buffer.from(stored.substring(sep + 1), "base64");
-  const hash = crypto.scryptSync(password, salt, 64);
+  const hash = await scrypt(password, salt, 64);
   if (hash.length !== storedHash.length) return false;
   return crypto.timingSafeEqual(hash, storedHash);
+}
+
+// ─────────────────────────────────────────
+// Password validation (type + length)
+// ─────────────────────────────────────────
+const PASSWORD_MIN_LENGTH = 8;
+
+function validatePassword(password) {
+  if (password === undefined)
+    return "Password is required";
+  if (typeof password !== "string")
+    return "Password must be a string";
+  if (password.length < PASSWORD_MIN_LENGTH)
+    return `Password must be at least ${PASSWORD_MIN_LENGTH} characters`;
+  return null;
 }
 
 // ─────────────────────────────────────────
@@ -145,6 +163,15 @@ const signupLimiter = rateLimit({
   validate: { trustProxy: false, xForwardedForHeader: false },
 });
 
+const connectLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: "Too many connection attempts from this IP, please try again after 5 minutes" },
+  validate: { trustProxy: false, xForwardedForHeader: false },
+});
+
 const uploadLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
   limit: 10,
@@ -155,14 +182,16 @@ const uploadLimiter = rateLimit({
 });
 
 // Routes
-app.post("/signup", signupLimiter, (req, res) => {
+app.post("/signup", signupLimiter, async (req, res) => {
   const { name, email, publicKey, password } = req.body;
   if (!name || name.trim() === "")
     return res.status(400).json({ error: "Name is required" });
   if (!email || !email.includes("@"))
     return res.status(400).json({ error: "Valid email is required" });
-  if (!password)
-    return res.status(400).json({ error: "Password is required" });
+
+  const passwordError = validatePassword(password);
+  if (passwordError)
+    return res.status(400).json({ error: passwordError });
 
   const emailValue = email.trim();
   const usid = generateUSID();
@@ -171,25 +200,38 @@ app.post("/signup", signupLimiter, (req, res) => {
   const publicKeyBundle = JSON.stringify({
     identityKey: publicKey || null,
   });
-  const passwordHash = hashPassword(password);
+  let passwordHash;
+  try {
+    passwordHash = await hashPassword(password);
+  } catch {
+    return res.status(500).json({ error: "Password hashing failed" });
+  }
 
   // Identity Registry Check
   idDb.get(
     "SELECT id, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
     [emailValue],
-    (err, row) => {
+    async (err, row) => {
       if (err)
         return res.status(500).json({ error: "Identity DB lookup failed" });
 
       if (row) {
         console.log(`[Signup] Identity RE-ENTRY: ${emailValue}`);
         const existingHashedUsid = row.hashed_usid;
+        // An account with no password hash cannot be claimed via signup.
+        if (!row.password_hash)
+          return res.status(401).json({ error: "Account has no password set; cannot claim" });
         // If a password hash already exists, verify the provided password.
-        // If no hash exists yet (pre-migration accounts), allow setting it.
-        if (row.password_hash && !verifyPassword(password, row.password_hash))
+        let valid;
+        try {
+          valid = await verifyPassword(password, row.password_hash);
+        } catch {
+          return res.status(500).json({ error: "Password verification failed" });
+        }
+        if (!valid)
           return res.status(401).json({ error: "Invalid password" });
         idDb.run(
-          "UPDATE users_metadata SET name = ?, password_hash = COALESCE(password_hash, ?) WHERE id = ?",
+          "UPDATE users_metadata SET name = ?, password_hash = ? WHERE id = ?",
           [name.trim(), passwordHash, row.id],
           (updateErr) => {
             if (updateErr)
@@ -198,7 +240,11 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT OR IGNORE INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [existingHashedUsid, publicKeyBundle],
               () => {
-                const jwtToken = jwt.sign({ userId: row.id, hashedUsid: existingHashedUsid }, JWT_SECRET);
+                const jwtToken = jwt.sign(
+                  { userId: row.id, hashedUsid: existingHashedUsid },
+                  JWT_SECRET,
+                  { expiresIn: "24h" }
+                );
                 res.json({
                   message: "Identity re-verified",
                   usid: existingHashedUsid,
@@ -223,7 +269,11 @@ app.post("/signup", signupLimiter, (req, res) => {
               "INSERT INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
               [hashed, publicKeyBundle],
               function () {
-                const jwtToken = jwt.sign({ userId, hashedUsid: hashed }, JWT_SECRET);
+                const jwtToken = jwt.sign(
+                  { userId, hashedUsid: hashed },
+                  JWT_SECRET,
+                  { expiresIn: "24h" }
+                );
                 res.json({ message: "Account created", usid: hashed, token: jwtToken });
               },
             );
@@ -234,7 +284,7 @@ app.post("/signup", signupLimiter, (req, res) => {
   );
 });
 
-app.post("/connect", (req, res) => {
+app.post("/connect", connectLimiter, (req, res) => {
   const { usid, email } = req.body;
   if ((!usid || !usid.trim()) && (!email || !email.includes("@"))) {
     return res.status(400).json({ error: "USID or valid Email is required to connect" });
@@ -247,19 +297,67 @@ app.post("/connect", (req, res) => {
     const hashed = hashUSID(cleanUsid);
 
     idDb.get(
-      "SELECT id, name, email, hashed_usid FROM users_metadata WHERE hashed_usid = ? OR hashed_usid = ?",
+      "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE hashed_usid = ? OR hashed_usid = ?",
       [cleanUsid, hashed],
-      (err, row) => {
+      async (err, row) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
-        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
-        res.json({
-          message: "Connected successfully",
-          usid: row.hashed_usid,
-          name: row.name,
-          email: row.email,
-          token: jwtToken,
+        // USID-based connect also requires proof of possession (issue #32).
+        const { password } = req.body;
+        const token = req.headers.authorization?.split(" ")[1];
+
+        if (password) {
+          const passwordError = validatePassword(password);
+          if (passwordError)
+            return res.status(400).json({ error: passwordError });
+        }
+
+        if (!password && !token) {
+          return res.status(401).json({ error: "Authentication required: provide password or session token" });
+        }
+
+        if (password) {
+          if (!row.password_hash)
+            return res.status(401).json({ error: "Account has no password set; cannot claim" });
+          let valid;
+          try {
+            valid = await verifyPassword(password, row.password_hash);
+          } catch {
+            return res.status(500).json({ error: "Password verification failed" });
+          }
+          if (!valid)
+            return res.status(401).json({ error: "Invalid password" });
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
+          return res.json({
+            message: "Connected successfully",
+            usid: row.hashed_usid,
+            name: row.name,
+            email: row.email,
+            token: jwtToken,
+          });
+        }
+
+        jwt.verify(token, JWT_SECRET, (err, decoded) => {
+          if (err) return res.status(401).json({ error: "Invalid token" });
+          if (decoded.hashedUsid !== row.hashed_usid)
+            return res.status(403).json({ error: "Token does not match this account" });
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
+          res.json({
+            message: "Connected successfully",
+            usid: row.hashed_usid,
+            name: row.name,
+            email: row.email,
+            token: jwtToken,
+          });
         });
       }
     );
@@ -270,10 +368,16 @@ app.post("/connect", (req, res) => {
     const { password } = req.body;
     const token = req.headers.authorization?.split(" ")[1];
 
+    if (password) {
+      const passwordError = validatePassword(password);
+      if (passwordError)
+        return res.status(400).json({ error: passwordError });
+    }
+
     idDb.get(
       "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
       [email.trim()],
-      (err, row) => {
+      async (err, row) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
@@ -282,9 +386,21 @@ app.post("/connect", (req, res) => {
         }
 
         if (password) {
-          if (!row.password_hash || !verifyPassword(password, row.password_hash))
+          if (!row.password_hash)
+            return res.status(401).json({ error: "Account has no password set; cannot claim" });
+          let valid;
+          try {
+            valid = await verifyPassword(password, row.password_hash);
+          } catch {
+            return res.status(500).json({ error: "Password verification failed" });
+          }
+          if (!valid)
             return res.status(401).json({ error: "Invalid password" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           return res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
@@ -299,7 +415,11 @@ app.post("/connect", (req, res) => {
           if (err) return res.status(401).json({ error: "Invalid token" });
           if (decoded.hashedUsid !== row.hashed_usid)
             return res.status(403).json({ error: "Token does not match this account" });
-          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          const jwtToken = jwt.sign(
+            { userId: row.id, hashedUsid: row.hashed_usid },
+            JWT_SECRET,
+            { expiresIn: "24h" }
+          );
           res.json({
             message: "Connected successfully",
             usid: row.hashed_usid,
