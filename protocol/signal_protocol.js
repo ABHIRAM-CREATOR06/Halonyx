@@ -28,6 +28,63 @@ class SignalProtocol {
     this._ready   = false;
   }
 
+  static get SIGNED_PRE_KEY_ROTATION_INTERVAL() {
+    return 7 * 24 * 60 * 60 * 1000; // 7 days
+  }
+
+  async rotateSignedPreKeyIfNecessary() {
+    const now = Date.now();
+    const lastRotation = this.identity?.signedPreKeyRotationAt || 0;
+    if (now - lastRotation < SignalProtocol.SIGNED_PRE_KEY_ROTATION_INTERVAL) {
+      return false;
+    }
+
+    const newSPK = await this.crypto.generateDhKeyPair();
+    const newSPKSignature = await this.crypto.signEd25519(
+      newSPK.publicKeyBytes,
+      this.identity.signingPrivateKey
+    );
+
+    const newIdentity = {
+      ...this.identity,
+      signedPreKeyPublicBytes: newSPK.publicKeyBytes,
+      signedPreKeyPrivate: newSPK.privateKey,
+      signedPreKeySignature: newSPKSignature,
+      signedPreKeyRotationAt: now,
+    };
+
+    try {
+      const res = await fetch('/keys/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${this.token}`,
+        },
+        body: JSON.stringify({
+          identityKey: this.crypto.bufferToBase64(newSPK.publicKeyBytes),
+        }),
+      });
+      if (!res.ok) {
+        console.warn('[Signal] Failed to upload rotated signed pre-key');
+        return false;
+      }
+    } catch (e) {
+      console.warn('[Signal] Failed to upload rotated signed pre-key', e);
+      return false;
+    }
+
+    this.identity = newIdentity;
+    await this.idb.saveIdentity(newIdentity);
+    console.log('[Signal] Signed pre-key rotated successfully');
+    return true;
+  }
+
+  async clearSession(peerUsid) {
+    this.sessions.delete(peerUsid);
+    this._sessionMeta.delete(peerUsid);
+    await this.idb.deleteSession(peerUsid);
+  }
+
   _validateCryptoKey(key, algorithm, usage) {
     return !!key && key.type === 'private' && key.algorithm?.name === algorithm &&
       Array.from(key.usages || []).includes(usage);
