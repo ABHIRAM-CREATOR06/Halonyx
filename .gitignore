@@ -4,6 +4,8 @@ node_modules/
 # Environment / secrets
 .env
 .env.*
+# Example env file is tracked (see .env.example)
+!.env.example
 backend/db/.jwt_secret
 
 # SQLite databases — never commit actual data or key material
