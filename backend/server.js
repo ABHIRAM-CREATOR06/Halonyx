@@ -160,6 +160,15 @@ const signupLimiter = rateLimit({
   validate: { trustProxy: false, xForwardedForHeader: false },
 });
 
+const connectLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: "Too many connection attempts from this IP, please try again after 5 minutes" },
+  validate: { trustProxy: false, xForwardedForHeader: false },
+});
+
 const uploadLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
   limit: 10,
@@ -253,7 +262,7 @@ app.post("/signup", signupLimiter, (req, res) => {
   );
 });
 
-app.post("/connect", (req, res) => {
+app.post("/connect", connectLimiter, (req, res) => {
   const { usid, email } = req.body;
   if ((!usid || !usid.trim()) && (!email || !email.includes("@"))) {
     return res.status(400).json({ error: "USID or valid Email is required to connect" });

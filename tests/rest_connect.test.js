@@ -145,7 +145,7 @@ test("POST /connect", async (t) => {
     for (let i = 0; i < 15; i += 1) {
       const res = await h.request("POST", "/connect", {
         ip,
-        body: { email: "nonexistent@example.com" },
+        body: { email: "nonexistent@example.com", password: "rateLimitPass123" },
       });
       if (res.status === 429) {
         limited = true;
