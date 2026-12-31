@@ -96,6 +96,9 @@ const JWT_SECRET_FILE = path.join(DB_DIR, ".jwt_secret");
 
 function getJwtSecret() {
   if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  if (fs.existsSync(JWT_SECRET_FILE)) {
+    return fs.readFileSync(JWT_SECRET_FILE, "utf8").trim();
+  }
   throw new Error("JWT_SECRET environment variable is required");
 }
 const JWT_SECRET = getJwtSecret();
