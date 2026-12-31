@@ -92,6 +92,7 @@ const dbReady = Promise.all([
 ])).then(applyProfileBioMigration).then(applyPasswordHashMigration);
 
 const crypto = require("crypto");
+const util = require("util");
 const JWT_SECRET_FILE = path.join(DB_DIR, ".jwt_secret");
 
 function getJwtSecret() {
@@ -103,23 +104,25 @@ function getJwtSecret() {
 }
 const JWT_SECRET = getJwtSecret();
 
+const scrypt = util.promisify(crypto.scrypt);
+
 // ─────────────────────────────────────────
 // Password hashing (proof of possession for /signup and /connect)
-// Uses crypto.scryptSync with a per-password random 16-byte salt.
-// Stored format: base64(salt):base64(hash)
+// Uses crypto.scrypt (async, via promisify) with a per-password random
+// 16-byte salt. Stored format: base64(salt):base64(hash)
 // ─────────────────────────────────────────
-function hashPassword(password) {
+async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(password, salt, 64);
+  const hash = await scrypt(password, salt, 64);
   return salt.toString("base64") + ":" + hash.toString("base64");
 }
 
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   const sep = stored.lastIndexOf(":");
   if (sep <= 0) return false;
   const salt = Buffer.from(stored.substring(0, sep), "base64");
   const storedHash = Buffer.from(stored.substring(sep + 1), "base64");
-  const hash = crypto.scryptSync(password, salt, 64);
+  const hash = await scrypt(password, salt, 64);
   if (hash.length !== storedHash.length) return false;
   return crypto.timingSafeEqual(hash, storedHash);
 }
@@ -179,7 +182,7 @@ const uploadLimiter = rateLimit({
 });
 
 // Routes
-app.post("/signup", signupLimiter, (req, res) => {
+app.post("/signup", signupLimiter, async (req, res) => {
   const { name, email, publicKey, password } = req.body;
   if (!name || name.trim() === "")
     return res.status(400).json({ error: "Name is required" });
@@ -197,13 +200,18 @@ app.post("/signup", signupLimiter, (req, res) => {
   const publicKeyBundle = JSON.stringify({
     identityKey: publicKey || null,
   });
-  const passwordHash = hashPassword(password);
+  let passwordHash;
+  try {
+    passwordHash = await hashPassword(password);
+  } catch {
+    return res.status(500).json({ error: "Password hashing failed" });
+  }
 
   // Identity Registry Check
   idDb.get(
     "SELECT id, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
     [emailValue],
-    (err, row) => {
+    async (err, row) => {
       if (err)
         return res.status(500).json({ error: "Identity DB lookup failed" });
 
@@ -214,7 +222,13 @@ app.post("/signup", signupLimiter, (req, res) => {
         if (!row.password_hash)
           return res.status(401).json({ error: "Account has no password set; cannot claim" });
         // If a password hash already exists, verify the provided password.
-        if (!verifyPassword(password, row.password_hash))
+        let valid;
+        try {
+          valid = await verifyPassword(password, row.password_hash);
+        } catch {
+          return res.status(500).json({ error: "Password verification failed" });
+        }
+        if (!valid)
           return res.status(401).json({ error: "Invalid password" });
         idDb.run(
           "UPDATE users_metadata SET name = ?, password_hash = ? WHERE id = ?",
@@ -285,7 +299,7 @@ app.post("/connect", connectLimiter, (req, res) => {
     idDb.get(
       "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE hashed_usid = ? OR hashed_usid = ?",
       [cleanUsid, hashed],
-      (err, row) => {
+      async (err, row) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
@@ -306,7 +320,13 @@ app.post("/connect", connectLimiter, (req, res) => {
         if (password) {
           if (!row.password_hash)
             return res.status(401).json({ error: "Account has no password set; cannot claim" });
-          if (!verifyPassword(password, row.password_hash))
+          let valid;
+          try {
+            valid = await verifyPassword(password, row.password_hash);
+          } catch {
+            return res.status(500).json({ error: "Password verification failed" });
+          }
+          if (!valid)
             return res.status(401).json({ error: "Invalid password" });
           const jwtToken = jwt.sign(
             { userId: row.id, hashedUsid: row.hashed_usid },
@@ -357,7 +377,7 @@ app.post("/connect", connectLimiter, (req, res) => {
     idDb.get(
       "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
       [email.trim()],
-      (err, row) => {
+      async (err, row) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
@@ -368,7 +388,13 @@ app.post("/connect", connectLimiter, (req, res) => {
         if (password) {
           if (!row.password_hash)
             return res.status(401).json({ error: "Account has no password set; cannot claim" });
-          if (!verifyPassword(password, row.password_hash))
+          let valid;
+          try {
+            valid = await verifyPassword(password, row.password_hash);
+          } catch {
+            return res.status(500).json({ error: "Password verification failed" });
+          }
+          if (!valid)
             return res.status(401).json({ error: "Invalid password" });
           const jwtToken = jwt.sign(
             { userId: row.id, hashedUsid: row.hashed_usid },
