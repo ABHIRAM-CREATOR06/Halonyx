@@ -1539,7 +1539,13 @@ async function connectIdentity() {
   btn.disabled = true;
   btn.textContent = "Connecting...";
 
-  const payload = inputVal.includes("@") ? { email: inputVal } : { usid: inputVal };
+  const isEmail = inputVal.includes("@");
+  const payload = isEmail ? { email: inputVal } : { usid: inputVal };
+  if (isEmail) {
+    const password = document.getElementById("connect-password").value;
+    if (!password) return showSnackbar("Password is required for email-based connect", "warn");
+    payload.password = password;
+  }
 
   try {
     const res = await fetch("/connect", {
@@ -1603,8 +1609,10 @@ function setNetStatus(state) {
 async function signup() {
   const name = document.getElementById("name").value.trim();
   const email = document.getElementById("email").value.trim();
+  const password = document.getElementById("signup-password").value;
   if (!name) return showSnackbar("Name is required", "warn");
   if (!email) return showSnackbar("Email is required", "warn");
+  if (!password) return showSnackbar("Password is required", "warn");
 
   const btn = document.getElementById("signup-btn");
   btn.disabled = true;
@@ -1614,7 +1622,7 @@ async function signup() {
     const res = await fetch("/signup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, email }),
+      body: JSON.stringify({ name, email, password }),
     });
     const data = await res.json();
     if (res.ok) {
@@ -3086,6 +3094,16 @@ function setupEventListeners() {
   document
     .getElementById("email")
     .addEventListener("keypress", (e) => e.key === "Enter" && signup());
+
+  // Toggle connect password field visibility when input contains "@"
+  const connectInput = document.getElementById("connect-input");
+  const connectPasswordWrap = document.getElementById("connect-password-wrap");
+  if (connectInput && connectPasswordWrap) {
+    connectInput.addEventListener("input", () => {
+      const isEmail = connectInput.value.includes("@");
+      connectPasswordWrap.style.display = isEmail ? "block" : "none";
+    });
+  }
 
   document.getElementById("send-btn").addEventListener("click", () => sendMessage());
   document.getElementById("reset-secure-session-btn")?.addEventListener("click", () => resetSecureSession());

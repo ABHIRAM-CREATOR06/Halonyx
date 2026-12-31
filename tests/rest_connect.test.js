@@ -6,7 +6,7 @@ const { hashUSID } = require("../backend/utils");
 
 test("POST /connect", async (t) => {
   const h = await startHarness();
-  const alice = await h.createUser({ name: "Alice" });
+  const alice = await h.createUser({ name: "Alice", password: "alicePass123" });
 
   t.after(async () => {
     const errors = await h.stop();
@@ -42,9 +42,9 @@ test("POST /connect", async (t) => {
 
     await h.sql.run(
       h.idDb,
-      `INSERT INTO users_metadata (name, email, hashed_usid)
-       VALUES (?, ?, ?)`,
-      ["Legacy User", "legacy@example.com", hashedUsid],
+      `INSERT INTO users_metadata (name, email, hashed_usid, password_hash)
+       VALUES (?, ?, ?, ?)`,
+      ["Legacy User", "legacy@example.com", hashedUsid, null],
     );
 
     const res = await h.request("POST", "/connect", {
@@ -56,14 +56,54 @@ test("POST /connect", async (t) => {
     assert.equal(res.json.name, "Legacy User");
   });
 
-  await t.test("connects using email", async () => {
+  await t.test("connects using email with correct password", async () => {
     const res = await h.request("POST", "/connect", {
-      body: { email: alice.email },
+      body: { email: alice.email, password: "alicePass123" },
     });
 
     assert.equal(res.status, 200);
     assert.equal(res.json.usid, alice.hashedUsid);
     assert.equal(res.json.email, alice.email);
+  });
+
+  await t.test("connects using email with wrong password is rejected", async () => {
+    const res = await h.request("POST", "/connect", {
+      body: { email: alice.email, password: "wrongPass" },
+    });
+
+    assert.equal(res.status, 401);
+    assert.deepEqual(res.json, { error: "Invalid password" });
+  });
+
+  await t.test("connects using email without password or token is rejected", async () => {
+    const res = await h.request("POST", "/connect", {
+      body: { email: alice.email },
+    });
+
+    assert.equal(res.status, 401);
+  });
+
+  await t.test("connects using email with valid session token", async () => {
+    const token = h.mintToken({ userId: alice.userId, hashedUsid: alice.hashedUsid });
+    const res = await h.request("POST", "/connect", {
+      body: { email: alice.email },
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(res.json.usid, alice.hashedUsid);
+  });
+
+  await t.test("connects using email with token for different account is rejected", async () => {
+    const bob = await h.createUser({ name: "Bob", password: "bobPass123" });
+    const bobToken = h.mintToken({ userId: bob.userId, hashedUsid: bob.hashedUsid });
+    const res = await h.request("POST", "/connect", {
+      body: { email: alice.email },
+      headers: { authorization: `Bearer ${bobToken}` },
+    });
+
+    assert.equal(res.status, 403);
+    assert.deepEqual(res.json, { error: "Token does not match this account" });
   });
 
   await t.test("returns 404 for an unknown USID", async () => {
