@@ -125,6 +125,21 @@ function verifyPassword(password, stored) {
 }
 
 // ─────────────────────────────────────────
+// Password validation (type + length)
+// ─────────────────────────────────────────
+const PASSWORD_MIN_LENGTH = 8;
+
+function validatePassword(password) {
+  if (password === undefined)
+    return "Password is required";
+  if (typeof password !== "string")
+    return "Password must be a string";
+  if (password.length < PASSWORD_MIN_LENGTH)
+    return `Password must be at least ${PASSWORD_MIN_LENGTH} characters`;
+  return null;
+}
+
+// ─────────────────────────────────────────
 // Migration: add password_hash column to users_metadata
 // ─────────────────────────────────────────
 async function applyPasswordHashMigration() {
@@ -161,8 +176,10 @@ app.post("/signup", signupLimiter, (req, res) => {
     return res.status(400).json({ error: "Name is required" });
   if (!email || !email.includes("@"))
     return res.status(400).json({ error: "Valid email is required" });
-  if (!password)
-    return res.status(400).json({ error: "Password is required" });
+
+  const passwordError = validatePassword(password);
+  if (passwordError)
+    return res.status(400).json({ error: passwordError });
 
   const emailValue = email.trim();
   const usid = generateUSID();
@@ -259,6 +276,12 @@ app.post("/connect", (req, res) => {
         const { password } = req.body;
         const token = req.headers.authorization?.split(" ")[1];
 
+        if (password) {
+          const passwordError = validatePassword(password);
+          if (passwordError)
+            return res.status(400).json({ error: passwordError });
+        }
+
         if (!password && !token) {
           return res.status(401).json({ error: "Authentication required: provide password or session token" });
         }
@@ -299,6 +322,12 @@ app.post("/connect", (req, res) => {
     // target's email from obtaining a JWT for that account (issue #32).
     const { password } = req.body;
     const token = req.headers.authorization?.split(" ")[1];
+
+    if (password) {
+      const passwordError = validatePassword(password);
+      if (passwordError)
+        return res.status(400).json({ error: passwordError });
+    }
 
     idDb.get(
       "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
