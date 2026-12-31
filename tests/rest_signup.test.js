@@ -3,6 +3,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const jwt = require("jsonwebtoken");
 const { startHarness, TEST_JWT_SECRET } = require("./rest_harness");
+const { hashUSID } = require("../backend/utils");
 
 test("REST signup route", async (t) => {
   const h = await startHarness();
@@ -126,6 +127,71 @@ test("REST signup route", async (t) => {
 
     assert.equal(metadata.name, "Updated Alice");
     assert.equal(metadata.hashed_usid, existing.hashedUsid);
+  });
+
+  await t.test("rejects signup for an account whose password_hash is NULL", async () => {
+    // An account exists with no password hash (pre-migration / legacy).
+    const noPass = await h.sql.run(
+      h.idDb,
+      "INSERT INTO users_metadata (name, email, hashed_usid, password_hash) VALUES (?, ?, ?, ?)",
+      ["NoPass User", "nopass@example.com", hashUSID("nopass-usid"), null],
+    );
+    await h.sql.run(
+      h.db,
+      "INSERT INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)",
+      [hashUSID("nopass-usid"), JSON.stringify({ identityKey: "pk" })],
+    );
+
+    // Claiming it with a new password must be rejected.
+    const res = await h.request("POST", "/signup", {
+      body: {
+        name: "Claimed User",
+        email: "nopass@example.com",
+        password: "newPass123",
+      },
+    });
+    assert.equal(res.status, 401);
+    assert.deepEqual(res.json, { error: "Account has no password set; cannot claim" });
+
+    // The account must remain unclaimed.
+    const metadata = await h.sql.get(
+      h.idDb,
+      "SELECT password_hash FROM users_metadata WHERE email = ?",
+      ["nopass@example.com"],
+    );
+    assert.equal(metadata.password_hash, null);
+  });
+
+  await t.test("rejects a non-string password", async () => {
+    for (const password of [123, true, null, {}, []]) {
+      const res = await h.request("POST", "/signup", {
+        body: { name: "NonString", email: "nonstring@example.com", password },
+      });
+      assert.equal(res.status, 400, `password ${JSON.stringify(password)} should be rejected`);
+      assert.equal(res.json.error, "Password must be a string");
+    }
+  });
+
+  await t.test("rejects a password below the minimum length", async () => {
+    const res = await h.request("POST", "/signup", {
+      body: { name: "Short", email: "short@example.com", password: "short" },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, "Password must be at least 8 characters");
+  });
+
+  await t.test("token contains an expiry (exp) claim", async () => {
+    const res = await h.request("POST", "/signup", {
+      body: {
+        name: "Expiry",
+        email: "expiry@example.com",
+        password: "expiryPass123",
+      },
+    });
+    assert.equal(res.status, 200);
+    const payload = jwt.verify(res.json.token, TEST_JWT_SECRET);
+    assert.ok(payload.exp, "token should have an expiry claim");
+    assert.ok(payload.exp > Math.floor(Date.now() / 1000), "expiry should be in the future");
   });
 
   await h.assertRealDbUntouched();
