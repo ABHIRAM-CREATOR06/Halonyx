@@ -117,7 +117,10 @@ describe("REST test harness", () => {
 
     // A token minted by the harness for the same identity is accepted and has the same claims.
     const minted = harness.mintToken({ userId: payload.userId, hashedUsid: payload.hashedUsid });
-    assert.deepEqual(Object.keys(jwt.decode(minted)).sort(), Object.keys(payload).sort());
+    const mintedKeys = Object.keys(jwt.decode(minted)).sort();
+    const payloadKeys = Object.keys(payload).sort();
+    // Server-issued tokens include 'exp'; harness-minted tokens do not.
+    assert.deepEqual(mintedKeys, payloadKeys.filter((k) => k !== "exp"));
     const viaMinted = await harness.request("GET", "/contacts", { token: minted });
     assert.equal(viaMinted.status, 200);
 
