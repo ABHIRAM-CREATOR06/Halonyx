@@ -247,19 +247,45 @@ app.post("/connect", (req, res) => {
     const hashed = hashUSID(cleanUsid);
 
     idDb.get(
-      "SELECT id, name, email, hashed_usid FROM users_metadata WHERE hashed_usid = ? OR hashed_usid = ?",
+      "SELECT id, name, email, hashed_usid, password_hash FROM users_metadata WHERE hashed_usid = ? OR hashed_usid = ?",
       [cleanUsid, hashed],
       (err, row) => {
         if (err) return res.status(500).json({ error: "Identity DB lookup failed" });
         if (!row) return res.status(404).json({ error: "Identity not found. Please sign up first." });
 
-        const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
-        res.json({
-          message: "Connected successfully",
-          usid: row.hashed_usid,
-          name: row.name,
-          email: row.email,
-          token: jwtToken,
+        // USID-based connect also requires proof of possession (issue #32).
+        const { password } = req.body;
+        const token = req.headers.authorization?.split(" ")[1];
+
+        if (!password && !token) {
+          return res.status(401).json({ error: "Authentication required: provide password or session token" });
+        }
+
+        if (password) {
+          if (!row.password_hash || !verifyPassword(password, row.password_hash))
+            return res.status(401).json({ error: "Invalid password" });
+          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          return res.json({
+            message: "Connected successfully",
+            usid: row.hashed_usid,
+            name: row.name,
+            email: row.email,
+            token: jwtToken,
+          });
+        }
+
+        jwt.verify(token, JWT_SECRET, (err, decoded) => {
+          if (err) return res.status(401).json({ error: "Invalid token" });
+          if (decoded.hashedUsid !== row.hashed_usid)
+            return res.status(403).json({ error: "Token does not match this account" });
+          const jwtToken = jwt.sign({ userId: row.id, hashedUsid: row.hashed_usid }, JWT_SECRET);
+          res.json({
+            message: "Connected successfully",
+            usid: row.hashed_usid,
+            name: row.name,
+            email: row.email,
+            token: jwtToken,
+          });
         });
       }
     );
