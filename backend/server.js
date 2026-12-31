@@ -96,19 +96,7 @@ const JWT_SECRET_FILE = path.join(DB_DIR, ".jwt_secret");
 
 function getJwtSecret() {
   if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
-  try {
-    if (fs.existsSync(JWT_SECRET_FILE)) {
-      const stored = fs.readFileSync(JWT_SECRET_FILE, "utf8").trim();
-      if (stored && stored.length >= 16) return stored;
-    }
-    const secret = crypto.randomBytes(32).toString("hex");
-    const dbDir = DB_DIR;
-    if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
-    fs.writeFileSync(JWT_SECRET_FILE, secret, "utf8");
-    return secret;
-  } catch (e) {
-    return crypto.randomBytes(32).toString("hex");
-  }
+  throw new Error("JWT_SECRET environment variable is required");
 }
 const JWT_SECRET = getJwtSecret();
 
@@ -143,7 +131,7 @@ app.post("/signup", signupLimiter, (req, res) => {
   const hashed = hashUSID(usid);
   // Use submitted public key if provided, otherwise fall back to placeholder
   const publicKeyBundle = JSON.stringify({
-    identityKey: publicKey || "placeholder-public-key",
+    identityKey: publicKey || null,
   });
 
   // Identity Registry Check
@@ -707,7 +695,7 @@ app.get("/public-key/:hashedUsid", authenticate, (req, res) => {
           // bundle.identityKey is the hex public key stored during signup/upload
           if (
             bundle.identityKey &&
-            bundle.identityKey !== "placeholder-public-key"
+            bundle.identityKey !== null
           ) {
             return res.json({
               publicKey: bundle.identityKey,
@@ -730,7 +718,7 @@ app.get("/public-key/:hashedUsid", authenticate, (req, res) => {
             const pkb = JSON.parse(row2.public_key_bundle);
             if (
               !pkb.identityKey ||
-              pkb.identityKey === "placeholder-public-key"
+              pkb.identityKey === null
             ) {
               return res
                 .status(404)
@@ -1168,7 +1156,7 @@ wss.on("connection", (ws) => {
           JSON.stringify({
             content: emergencyContent,
             from: userHashedUsid,
-            token: "INTERNAL_UDP_SECRET"
+            token: process.env.UDP_SECRET
           }),
         );
         udpServer.send(udpMessage, UDP_PORT, "localhost", (err) => {
@@ -1229,7 +1217,7 @@ udpServer.on("message", (msg, rinfo) => {
     const data = JSON.parse(msg.toString());
 
     // --- Guard 4: Token validation ---
-    if (data.token !== "INTERNAL_UDP_SECRET") {
+    if (data.token !== process.env.UDP_SECRET) {
       console.warn(`[UDP] Unauthorized broadcast attempt from ${srcKey}`);
       return;
     }
