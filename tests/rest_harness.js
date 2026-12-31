@@ -26,6 +26,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const jwt = require("jsonwebtoken");
 // utils.js only needs `crypto`; requiring it does NOT load backend/server.js.
 const { generateUSID, hashUSID } = require("../backend/utils");
@@ -446,10 +447,17 @@ async function startHarness() {
       const hashedUsid = hashUSID(usid);
       const publicKeyBundle = JSON.stringify({ identityKey: options.publicKey || "placeholder-public-key" });
 
+      let passwordHash = null;
+      if (options.password) {
+        const salt = crypto.randomBytes(16);
+        const hash = crypto.scryptSync(options.password, salt, 64);
+        passwordHash = salt.toString("base64") + ":" + hash.toString("base64");
+      }
+
       const { lastID: userId } = await sql.run(
         idDb,
-        "INSERT INTO users_metadata (name, email, hashed_usid) VALUES (?, ?, ?)",
-        [name, email, hashedUsid],
+        "INSERT INTO users_metadata (name, email, hashed_usid, password_hash) VALUES (?, ?, ?, ?)",
+        [name, email, hashedUsid, passwordHash],
       );
       if (options.withAppUserRow !== false) {
         await sql.run(db, "INSERT INTO users (hashed_usid, public_key_bundle) VALUES (?, ?)", [hashedUsid, publicKeyBundle]);

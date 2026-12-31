@@ -101,7 +101,7 @@ describe("REST test harness", () => {
 
   it("accepts a JWT issued by the real /signup route and matches the harness token shape", async () => {
     const signup = await harness.request("POST", "/signup", {
-      body: { name: "Smoke Signup", email: "smoke-signup@example.test" },
+      body: { name: "Smoke Signup", email: "smoke-signup@example.test", password: "smokePass123" },
     });
     assert.equal(signup.status, 200, signup.text);
     assert.equal(typeof signup.json.token, "string");
@@ -140,7 +140,7 @@ describe("REST test harness", () => {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const res = await harness.request("POST", "/signup", {
           ip,
-          body: { name: `Rate ${tag} ${attempt}`, email: `rate-${tag}-${attempt}@example.test` },
+          body: { name: `Rate ${tag} ${attempt}`, email: `rate-${tag}-${attempt}@example.test`, password: "ratePass123" },
         });
         if (res.status === 429) return attempt;
         assert.equal(res.status, 200, `unexpected status ${res.status} on attempt ${attempt}: ${res.text}`);
@@ -154,14 +154,14 @@ describe("REST test harness", () => {
     // A different address still gets through while the first one is limited.
     const other = await harness.request("POST", "/signup", {
       ip: LIMIT_IP_B,
-      body: { name: "Rate b", email: "rate-b@example.test" },
+      body: { name: "Rate b", email: "rate-b@example.test", password: "ratePass123" },
     });
     assert.equal(other.status, 200, other.text);
 
     // And the first address is still limited afterwards.
     const again = await harness.request("POST", "/signup", {
       ip: LIMIT_IP_A,
-      body: { name: "Rate a again", email: "rate-a-again@example.test" },
+      body: { name: "Rate a again", email: "rate-a-again@example.test", password: "ratePass123" },
     });
     assert.equal(again.status, 429);
 

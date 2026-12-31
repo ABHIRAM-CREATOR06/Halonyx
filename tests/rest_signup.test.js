@@ -14,7 +14,7 @@ test("REST signup route", async (t) => {
 
   await t.test("rejects a missing name", async () => {
     const res = await h.request("POST", "/signup", {
-      body: { email: "missing-name@example.com" },
+      body: { email: "missing-name@example.com", password: "secret123" },
     });
 
     assert.equal(res.status, 400);
@@ -24,12 +24,21 @@ test("REST signup route", async (t) => {
   await t.test("rejects a missing or invalid email", async () => {
     for (const email of [undefined, "invalid-email"]) {
       const res = await h.request("POST", "/signup", {
-        body: { name: "Alice", email },
+        body: { name: "Alice", email, password: "secret123" },
       });
 
       assert.equal(res.status, 400);
       assert.deepEqual(res.json, { error: "Valid email is required" });
     }
+  });
+
+  await t.test("rejects a missing password", async () => {
+    const res = await h.request("POST", "/signup", {
+      body: { name: "Alice", email: "nopassword@example.com" },
+    });
+
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.json, { error: "Password is required" });
   });
 
   await t.test("creates a new account and returns a valid token", async () => {
@@ -38,6 +47,7 @@ test("REST signup route", async (t) => {
         name: "Alice",
         email: "alice-signup@example.com",
         publicKey: "alice-test-public-key",
+        password: "secret123",
       },
     });
 
@@ -53,13 +63,14 @@ test("REST signup route", async (t) => {
 
     const metadata = await h.sql.get(
       h.idDb,
-      "SELECT name, email, hashed_usid FROM users_metadata WHERE email = ?",
+      "SELECT name, email, hashed_usid, password_hash FROM users_metadata WHERE email = ?",
       ["alice-signup@example.com"],
     );
 
     assert.equal(metadata.name, "Alice");
     assert.equal(metadata.email, "alice-signup@example.com");
     assert.equal(metadata.hashed_usid, res.json.usid);
+    assert.ok(metadata.password_hash, "password hash should be stored");
 
     const user = await h.sql.get(
       h.db,
@@ -76,12 +87,25 @@ test("REST signup route", async (t) => {
     const existing = await h.createUser({
       name: "Original Alice",
       email: "existing-alice@example.com",
+      password: "originalPass",
     });
+
+    // Wrong password should be rejected
+    const wrongRes = await h.request("POST", "/signup", {
+      body: {
+        name: "Updated Alice",
+        email: "existing-alice@example.com",
+        password: "wrongPass",
+      },
+    });
+    assert.equal(wrongRes.status, 401);
+    assert.deepEqual(wrongRes.json, { error: "Invalid password" });
 
     const res = await h.request("POST", "/signup", {
       body: {
         name: "Updated Alice",
         email: "existing-alice@example.com",
+        password: "originalPass",
       },
     });
 
