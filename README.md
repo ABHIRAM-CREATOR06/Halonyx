@@ -45,7 +45,7 @@
 
 ---
 
-Halonyx is a self-hostable, end-to-end encrypted messenger built on the **Signal Protocol** — implemented from scratch rather than wrapped around `libsignal`. Every message is encrypted client-side with X3DH + Double Ratchet before it ever reaches the server; the relay only ever sees ciphertext. Files move directly peer-to-peer over **WebTorrent (BitTorrent over WebRTC )**, so the server is never in the data path for transfers either. **Safety Numbers** close the one gap E2EE alone can't: a compromised or malicious server substituting keys during setup.
+Halonyx is a self-hostable, end-to-end encrypted messenger built on the **Signal Protocol** — implemented from scratch rather than wrapped around `libsignal`. Every message is encrypted client-side with X3DH + Double Ratchet before it ever reaches the server; the relay never sees message plaintext. Files move directly peer-to-peer over **WebTorrent (BitTorrent over WebRTC )**, so the server is never in the data path for file transfers either. **Safety Numbers** close the one gap E2EE alone can't: a compromised or malicious server substituting keys during setup.
 
 It's a final-year project built as a deep, from-first-principles exploration of applied cryptography and is not a production messenger. The [threat model](specification_docs/security_docs/datathreat.md) and [compliance brief](specification_docs/compliance_doc/encryption-policy-brief.md) below are written with that honesty in mind.
 
@@ -303,7 +303,7 @@ Sender (Alice's Client)
   ├── 3. Encrypt via DR(Alice ↔ Bob)     → { to: Hash(Bob), encrypted: c1 }
   └── 4. Encrypt via DR(Alice ↔ Charlie) → { to: Hash(Charlie), encrypted: c2 }
         │
-        └── WebSocket Relay Server (Strict Zero-Knowledge)
+        └── WebSocket Relay Server
               │
               ├── Delivers c1 to Bob's mailbox (0 group table awareness)
               └── Delivers c2 to Charlie's mailbox (0 group table awareness)
