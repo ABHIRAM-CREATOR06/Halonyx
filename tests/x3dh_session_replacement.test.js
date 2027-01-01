@@ -156,7 +156,13 @@ test("acceptSession creates a session when none exists and both peers converge",
     alice.crypto,
   );
   const drAlice = new DoubleRatchet(alice.crypto);
-  await drAlice.initialize(shared, bob.identity.signedPreKeyPublicBytes, true);
+  await drAlice.initialize(shared, bob.identity.signedPreKeyPublicBytes, true,
+    null,
+    alice.identity.identityPublicBytes,
+    alice.identity.signingPublicBytes,
+    bob.identity.identityPublicBytes,
+    bob.identity.signingPublicBytes,
+  );
 
   const initMsg = {
     type: "x3dh_init",
@@ -178,7 +184,7 @@ test("acceptSession creates a session when none exists and both peers converge",
   assert.equal(alice.sessions.has("bob"), false, "Alice should not auto-gain a session");
 
   alice.sessions.set("bob", drAlice);
-  alice._sessionMeta.set("bob", { peerIdentityPublicBytes: bob.identity.identityPublicBytes });
+  alice._sessionMeta.set("bob", { peerIdentityPublicBytes: bob.identity.identityPublicBytes, peerSigningPublicBytes: bob.identity.signingPublicBytes });
 
   const encrypted = await drAlice.encrypt("hello Bob");
   const bobDr = bob.sessions.get("alice");
