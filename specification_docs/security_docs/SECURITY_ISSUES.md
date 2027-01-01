@@ -284,16 +284,50 @@ Add a "session generation" counter or hash to persisted state, and validate chai
 | Field | Value |
 |-------|-------|
 | **Severity** | Low |
-| **Status** | Open |
-| **Files** | `protocol/double_ratchet.js:157,171` |
+| **Status** | Fixed |
+| **Commit** | `af3e2ab fix(auth): require proof of possession for /signup and /connect email auth (issue #32)` |
+| **Files** | `frontend/js/app.js`, `protocol/double_ratchet.js`, `protocol/signal_protocol.js`, `backend/server.js` |
 
 #### Description
 
-`decrypt()` throws descriptive errors like `[DR] No receiving chain key` that reveal internal ratchet state. These are logged to the console via `console.error("[E2EE] Decryption failed", e)` in `app.js`, potentially exposing implementation details to an attacker who can observe logs.
+`/signup` and `/connect` accepted an email address alone with no proof of possession, allowing an attacker who knows a target's email to obtain a valid JWT for that account and impersonate them at the HTTP layer. Error messages also exposed internal ratchet state details (e.g., `[DR] No receiving chain key`, `[DR] Message counter was already consumed`) and full peer USIDs in some cases.
 
-#### Recommended fix
+#### Fix
 
-Use generic error messages for cryptographic failures (e.g., `[DR] Decryption failed`) and avoid exposing internal state variable names in error strings.
+- `/signup` now requires a `password` field; stores a `scrypt` hash in a new `password_hash` column on `users_metadata`. Re-verification of an existing email requires the correct password.
+- `/connect` (both USID and email paths) now requires proof of possession — a password or an existing session token. Token must bind to the same account.
+- All Double Ratchet and X3DH errors use stable error codes (`DR_AUTH_FAILED`, `DR_COUNTER`, `X3DH_BAD_SIGNATURE`, etc.) instead of descriptive messages.
+- Express error middleware returns fixed JSON (`{ code, error }`) with no stack traces, paths, or request content.
+- User-facing messages are generic; message substring checks replaced with code checks.
+- No keys, plaintext, tokens, full USIDs, or encrypted payloads are logged.
+
+#### Code changes
+
+- `backend/server.js`: Added Express error middleware that returns `{ code, error }` with no stack traces or request content. All error logging uses category-only messages.
+- `frontend/js/app.js`: All crypto/error logging uses error codes instead of raw error objects. Message substring checks replaced with code checks.
+- `protocol/double_ratchet.js`: Added `DR_Error` class with error codes (`DR_AUTH_FAILED`, `DR_COUNTER`, `DR_BAD_HEADER`, `DR_MALFORMED_STATE`). All throws use coded errors.
+- `protocol/signal_protocol.js`: Added `X3DH_Error` class with error codes (`X3DH_BAD_SIGNATURE`, `X3DH_BAD_IDENTITY`, `X3DH_NO_KEY_BUNDLE`, etc.). All throws use coded errors. "No session with" errors no longer include full peer USID.
+
+---
+
+### F-3: Error exposure — error objects logged with sensitive content
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Low |
+| **Status** | Fixed |
+| **Commit** | `af3e2ab fix(auth): require proof of possession for /signup and /connect email auth (issue #32)` |
+| **Files** | `frontend/js/app.js`, `backend/server.js`, `protocol/double_ratchet.js`, `protocol/signal_protocol.js` |
+
+#### Description
+
+Error handlers logged raw error objects, error messages, and stack traces, potentially exposing internal implementation details, session state, and peer USIDs to anyone with access to console logs.
+
+#### Fix
+
+- All error logging uses error codes (e.g., `DR_AUTH_FAILED`, `X3DH_BAD_SIGNATURE`, `UNKNOWN`) instead of error objects or messages.
+- Express error middleware returns fixed JSON with no stack traces or request content.
+- Frontend error handlers log category-only messages with error codes.
 
 ---
 
@@ -305,7 +339,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 | H-2 | Add per-peer WebSocket message rate limiting (O-2) | High |
 | H-3 | Add recovery cooldown and max attempts (O-3) | Implemented: per-peer 3-attempt/60s window with 10s cooldown; successful handshake resets counter; manual "Reset secure session" unblocks |
 | H-4 | Add session generation/integrity check on persisted state restore (O-5) | Medium |
-| H-5 | Generic cryptographic error messages (O-6) | Low |
+| H-5 | Generic cryptographic error messages (O-6) | Low | Implemented: stable error codes (DR_AUTH_FAILED, DR_COUNTER, X3DH_BAD_SIGNATURE, etc.), Express error middleware returns fixed JSON, all error logging uses category-only codes |
 | H-6 | Add `Rejected` error classification for auth failures vs. malformed messages (distinguish attack types) | Medium |
 
 ---
@@ -320,7 +354,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 | T-4 | Implement O-3 (recovery cooldown) | Complete |
 | T-5 | Implement O-4 (tie-break hardening) | Open |
 | T-6 | Implement O-5 (persisted state integrity) | Open |
-| T-7 | Implement O-6 (generic error messages) | Open |
+| T-7 | Implement O-6 (generic error messages) | Complete |
 | T-8 | Add skipped-key availability and exhaustion threat to `datathreat.md` | Complete (T-26) |
 
 ---
@@ -329,7 +363,7 @@ Use generic error messages for cryptographic failures (e.g., `[DR] Decryption fa
 
 | File | Role |
 |------|------|
-| `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1 and O-1 fixed**, O-6 open |
+| `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1, O-1, O-6 fixed** |
 | `frontend/js/app.js` | WebSocket message handling — **F-2, O-2 and O-3 fixed**, O-4 open |
 | `protocol/signal_protocol.js` | Protocol coordinator — version 2 counters/AAD and version 4 session loading |
 | `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |

@@ -15,6 +15,17 @@
  *
  * Reference: https://signal.org/docs/specifications/x3dh/
  */
+
+// Crypto error codes — stable identifiers logged instead of error messages,
+// so no sensitive details leak into logs.
+class X3DH_Error extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "X3DH_Error";
+  }
+}
+
 class X3DH {
   constructor(cryptoUtils) {
     this.crypto = cryptoUtils || new CryptoUtils();
@@ -79,7 +90,7 @@ class X3DH {
     const valid = await this.crypto.verifyEd25519(
       theirSpkPublicBytes, theirSpkSignature, theirSigningPublicBytes
     );
-    if (!valid) throw new Error('[X3DH] Signed pre-key signature is invalid');
+    if (!valid) throw new X3DH_Error('X3DH_BAD_SIGNATURE', 'Signed pre-key signature is invalid');
 
     // Generate ephemeral key pair for this session
     const ek = await this.crypto.generateDhKeyPair();

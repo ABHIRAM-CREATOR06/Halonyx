@@ -192,7 +192,7 @@ function resizeComposerTextarea(textarea) {
 function messageBodyHTML(message, className) {
   if (message.fmt === "md" && window.HalonyxMarkdownRender) {
     try { return `<div class="${className} markdown-content">${window.HalonyxMarkdownRender.renderMarkdown(String(message.content || ""))}</div>`; }
-    catch (e) { console.warn("[Markdown] Render failed", e); }
+    catch (e) { console.warn("[Markdown] Render failed", e && e.code ? e.code : "UNKNOWN"); }
   }
   return `<div class="${className}">${escapeHTML(message.content || "")}</div>`;
 }
@@ -220,7 +220,7 @@ async function getHistoryCryptoKey() {
     );
     return _historyCryptoKey;
   } catch (e) {
-    console.error("[MessageHistory] CryptoKey derivation error", e);
+    console.error("[MessageHistory] CryptoKey derivation error", e && e.code ? e.code : "UNKNOWN");
     return null;
   }
 }
@@ -233,7 +233,7 @@ async function persistMessageHistory(snapshot) {
     let legacyCleanupFailed = false;
     if (snapshot.legacyStorageKey && snapshot.legacyStorageKey !== key) {
       try { localStorage.removeItem(snapshot.legacyStorageKey); }
-      catch (e) { legacyCleanupFailed = true; console.warn("[MessageHistory] Encrypted copy saved, but old legacy storage could not be removed", e); }
+      catch (e) { legacyCleanupFailed = true; console.warn("[MessageHistory] Encrypted copy saved, but old legacy storage could not be removed", e && e.code ? e.code : "UNKNOWN"); }
     }
     if (legacyCleanupFailed) {
       historyStorageErrorShown = false;
@@ -252,7 +252,7 @@ async function persistMessageHistory(snapshot) {
     }
   } catch (e) {
     const quota = e?.name === "QuotaExceededError" || e?.name === "NS_ERROR_DOM_QUOTA_REACHED";
-    console.error("[MessageHistory] Encrypted save failed", e);
+    console.error("[MessageHistory] Encrypted save failed", e && e.code ? e.code : "UNKNOWN");
     showSnackbar(quota
       ? "History storage is full. Messages and reactions remain in memory and are not saved on this device."
       : "History encryption or storage failed. Messages and reactions remain in memory and are not saved on this device.", "error");
@@ -314,7 +314,7 @@ async function loadMessageHistoryAsync() {
       return restored.history;
     }
   } catch (e) {
-    console.error("[MessageHistory] Decryption/Load error", e);
+    console.error("[MessageHistory] Decryption/Load error", e && e.code ? e.code : "UNKNOWN");
   }
   return {};
 }
@@ -328,7 +328,7 @@ function loadMessageHistory() {
       if (legacyHistoryStorageKey) saveMessageHistory();
       if (currentChatType === "group" ? currentChatGroupId : currentChatUsid) renderMessages();
     })
-    .catch((e) => console.error("[MessageHistory] Load error", e));
+    .catch((e) => console.error("[MessageHistory] Load error", e && e.code ? e.code : "UNKNOWN"));
   return messageHistory;
 }
 
@@ -648,14 +648,14 @@ async function sendThreadReply() {
             const encrypted = await signalProtocol.encrypt(recipient, rawEnvelopeStr);
             ws.send(JSON.stringify({ type: "message", to: recipient, encrypted }));
           } catch (e) {
-            console.warn(`[Groups] Thread encryption failed for ${recipient}, refusing plaintext fallback:`, e);
+            console.warn("[Groups] Thread encryption failed; refusing plaintext fallback");
           }
         } else {
-          console.warn(`[Groups] No session with ${recipient}, refusing plaintext thread reply; initiating X3DH`);
-          startX3dhSession(recipient).catch((e) => console.warn("[Groups] Thread warm-up X3DH error:", e));
+          console.warn("[Groups] No session with peer; refusing plaintext thread reply; initiating X3DH");
+          startX3dhSession(recipient).catch((e) => console.warn("[Groups] Thread warm-up X3DH error"));
         }
       } catch (err) {
-        console.error(`[Groups] Thread dispatch error to ${recipient}:`, err);
+        console.error("[Groups] Thread dispatch error");
       }
     }
 
@@ -682,12 +682,13 @@ async function sendThreadReply() {
           failureDetail = "Handshake did not complete";
         }
       } catch (e) {
-        failureDetail = e.message || String(e);
-        console.error("[E2EE] Thread session setup failed:", e);
+        const code = e && e.code ? e.code : "UNKNOWN";
+        console.error("[E2EE] Thread session setup failed", code);
+        failureDetail = code;
       }
 
       if (!signalProtocol.hasSession(currentChatUsid)) {
-        if (failureDetail && failureDetail.includes("No key bundle")) {
+        if (failureDetail === "X3DH_BAD_OPK") {
           showSnackbar("Recipient has not registered encryption keys yet. Both peers must log in/refresh.", "warn");
         } else {
           showSnackbar("Cannot send reply: no secure session established with peer", "error");
@@ -700,7 +701,8 @@ async function sendThreadReply() {
     try {
       encrypted = await signalProtocol.encrypt(currentChatUsid, rawEnvelopeStr);
     } catch (e) {
-      console.error("[E2EE] Thread encryption failed, refusing to send", e);
+      const code = e && e.code ? e.code : "UNKNOWN";
+      console.error("[E2EE] Thread encryption failed, refusing to send", code);
       showSnackbar("Encryption failed: thread reply not sent", "error");
       return;
     }
@@ -794,10 +796,10 @@ function getBTClient() {
         },
       });
       btClient.on("error", (err) => {
-        console.warn("[BitTorrent] Client error:", err.message);
+        console.warn("[BitTorrent] Client error", err && err.code ? err.code : "UNKNOWN");
       });
     } catch (e) {
-      console.error("[BitTorrent] Failed to init:", e);
+      console.error("[BitTorrent] Failed to init", e && e.code ? e.code : "UNKNOWN");
     }
   }
   return btClient;
@@ -827,7 +829,8 @@ function checkIdentity() {
       .init(myUsid, token)
       .then(() => connectWS())
       .catch((e) => {
-        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", e?.name || "Error");
+        const code = e && e.code ? e.code : "UNKNOWN";
+        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", code);
         showSnackbar("Encryption identity could not be restored. No replacement identity was created; local key data was preserved. Resolve the storage issue and reload.", "error");
         loader.style.display = "none";
       });
@@ -851,7 +854,7 @@ function startHeartbeat() {
       try {
         ws.send(JSON.stringify({ type: "ping" }));
       } catch (e) {
-        console.warn("[WS] Heartbeat ping error:", e);
+        console.warn("[WS] Heartbeat ping error", e && e.code ? e.code : "UNKNOWN");
       }
     }
   }, 25000);
@@ -880,7 +883,7 @@ function connectWS() {
       const data = JSON.parse(event.data);
       handleWSMessage(data);
     } catch (e) {
-      console.error("[WS] Parse error:", e);
+      console.error("[WS] Parse error", e && e.code ? e.code : "UNKNOWN");
     }
   };
 
@@ -1104,7 +1107,8 @@ async function recoverSession(peerUsid) {
         showSnackbar("Secure session refreshed — ask the peer to resend the message", "info");
       }
     } catch (e) {
-      console.error("[E2EE] Session recovery failed", e);
+      const code = e && e.code ? e.code : "UNKNOWN";
+      console.warn(`[E2EE] Session recovery failed (${code})`);
     } finally {
       sessionRecoveryRequests.delete(peerUsid);
     }
@@ -1127,7 +1131,7 @@ async function handleWSMessage(data) {
         console.log("[Migration] USID updated to canonical hashed format.");
       }
       if (signalProtocol && signalProtocol.isReady) {
-        signalProtocol._uploadPublicBundle().catch((e) => console.warn("[Signal] Bundle sync on register:", e));
+        signalProtocol._uploadPublicBundle().catch((e) => console.warn("[Signal] Bundle sync on register", e && e.code ? e.code : "UNKNOWN"));
         signalProtocol.replenishPreKeysIfNecessary().catch(() => {});
       }
       hideSplashScreen();
@@ -1172,7 +1176,7 @@ async function handleWSMessage(data) {
           displayContent = await signalProtocol.decrypt(from, encrypted);
           console.log(`[E2EE] Decrypted message from ${from.substring(0, 12)}`);
         } catch (e) {
-          console.error("[E2EE] Decryption failed; session preserved, message skipped", e);
+          console.warn("[E2EE] Decryption failed; session preserved, message skipped");
           // Decryption failure (e.g. forged AES-GCM tag, corrupted ciphertext)
           // must not destroy an established session. The underlying Double
           // Ratchet restores its pre-decrypt state on authentication failure,
@@ -1355,7 +1359,8 @@ async function handleWSMessage(data) {
           replayingMessages.delete(from);
         }
       } catch (e) {
-        console.error("[E2EE] acceptSession failed", e);
+        const code = e && e.code ? e.code : "UNKNOWN";
+        console.warn(`[E2EE] acceptSession failed (${code})`);
       } finally {
         pendingX3dhHandshakes.delete(from);
       }
@@ -1572,7 +1577,8 @@ async function connectIdentity() {
         await signalProtocol.init(myUsid, token);
         document.getElementById("loader-status").textContent = "Identity restored. Connecting...";
       } catch (e) {
-        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", e?.name || "Error");
+        const code = e && e.code ? e.code : "UNKNOWN";
+        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", code);
         showSnackbar("Encryption identity could not be restored. No replacement identity was created; local key data was preserved. Resolve the storage issue and retry.", "error");
         document.getElementById("splash-loader-container").style.display = "none";
         return;
@@ -1646,7 +1652,8 @@ async function signup() {
           "Identity secured. Connecting...";
         console.log("[E2EE] Protocol initialized, key bundle uploaded");
       } catch (e) {
-        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", e?.name || "Error");
+        const code = e && e.code ? e.code : "UNKNOWN";
+        console.error("[E2EE] Protocol initialization stopped; local key data was preserved", code);
         showSnackbar("Encryption identity could not be restored. No replacement identity was created; local key data was preserved. Resolve the storage issue before continuing.", "error");
         document.getElementById("splash-loader-container").style.display = "none";
         return;
@@ -1692,11 +1699,11 @@ async function loadContacts() {
       );
       renderContactsList();
     } catch (parseErr) {
-      console.error("[Load Contacts] Failed to parse contacts JSON:", parseErr);
+      console.warn("[Load Contacts] Failed to parse contacts JSON");
       showSnackbar("Failed to load contacts - invalid data", "error");
     }
   } catch (e) {
-    console.error("[Load Contacts] Network error:", e.message);
+    console.error("[Load Contacts] Network error", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Failed to load contacts - network error", "error");
   }
 }
@@ -1824,7 +1831,7 @@ function renderContactsList() {
 
     list.innerHTML = html;
   } catch (e) {
-    console.error("[Render Contacts] Error rendering contact list:", e);
+    console.error("[Render Contacts] Error rendering contact list", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Error displaying contacts", "error");
   }
 }
@@ -1963,7 +1970,7 @@ async function addContact() {
       }
     }
   } catch (e) {
-    console.error("[Add Contact] Network/fetch error:", e.message, e);
+    console.error("[Add Contact] Network/fetch error", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Network error. Please check your connection.", "error");
   } finally {
     console.log("[Add Contact] Restoring button state");
@@ -2031,7 +2038,7 @@ async function removeContact(usid) {
       }
     }
   } catch (e) {
-    console.error("[Remove Contact] Network error:", e.message);
+    console.error("[Remove Contact] Network error", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Network error. Please check your connection.", "error");
   }
 }
@@ -2071,7 +2078,7 @@ async function openChat(hashedUsid) {
   if (!signalProtocol.hasSession(hashedUsid)) {
     console.log("[E2EE] Starting background key exchange for:", hashedUsid);
     startX3dhSession(hashedUsid).catch((e) => {
-      console.error("[E2EE] Background session start failed:", e);
+      console.error("[E2EE] Background session start failed", e && e.code ? e.code : "UNKNOWN");
     });
   }
 }
@@ -2130,7 +2137,7 @@ async function sendGroupMessage(forceContent, bypassThreatIntel = false) {
   for (const recipient of otherMembers) {
     try {
       if (!signalProtocol.hasSession(recipient)) {
-        await startX3dhSession(recipient).catch((e) => console.warn("[Groups] Member X3DH warm-up error:", e));
+        await startX3dhSession(recipient).catch((e) => console.warn("[Groups] Member X3DH warm-up error", e && e.code ? e.code : "UNKNOWN"));
       }
       if (signalProtocol.hasSession(recipient)) {
         try {
@@ -2220,11 +2227,11 @@ async function sendMessage(forceContent, bypassThreatIntel = false) {
       }
     } catch (e) {
       failureDetail = e.message || String(e);
-      console.error("[E2EE] Failed to initiate X3DH session:", e);
+      console.error("[E2EE] Failed to initiate X3DH session", e && e.code ? e.code : "UNKNOWN");
     }
 
     if (!signalProtocol.hasSession(currentChatUsid)) {
-      if (failureDetail && failureDetail.includes("No key bundle")) {
+      if (failureDetail && failureDetail === "X3DH_NO_KEY_BUNDLE") {
         showSnackbar("Recipient has not registered encryption keys yet. Both peers must log in/refresh.", "warn");
       } else {
         showSnackbar("Cannot send message: no secure session established with peer", "error");
@@ -2237,7 +2244,7 @@ async function sendMessage(forceContent, bypassThreatIntel = false) {
   try {
     encrypted = await signalProtocol.encrypt(currentChatUsid, rawEnvelopeStr);
   } catch (e) {
-    console.error("[E2EE] Encryption failed, refusing to send", e);
+    console.error("[E2EE] Encryption failed, refusing to send", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Encryption failed: message not sent", "error");
     return;
   }
@@ -2310,7 +2317,7 @@ async function sendReaction(targetId, emoji) {
       reactionQueueAcks.set(recipient, (reactionQueueAcks.get(recipient) || 0) + 1);
       ws.send(JSON.stringify({ type: 'message', to: recipient, encrypted }));
       sent++;
-    } catch (e) { console.warn('[Reaction] encrypted send failed', e); }
+    } catch (e) { console.warn('[Reaction] encrypted send failed', e && e.code ? e.code : "UNKNOWN"); }
   }
   if (!sent) {
     showSnackbar('Reaction could not be sent. Check the secure connection and try again.', 'error');
@@ -3024,7 +3031,7 @@ async function showSafetyNumbers() {
     updateVerifiedBadge();
     showDialog("safety-numbers-dialog");
   } catch (e) {
-    console.error("[SafetyNum] Error:", e);
+    console.error("[SafetyNum] Error", e && e.code ? e.code : "UNKNOWN");
     showSnackbar("Could not load safety numbers", "error");
   } finally {
     if (btn) {
@@ -3625,7 +3632,7 @@ async function sendThreadReplyDirect(content, bypassThreatIntel = false) {
             const encrypted = await signalProtocol.encrypt(recipient, rawEnvelopeStr);
             ws.send(JSON.stringify({ type: "message", to: recipient, encrypted }));
           } catch (e) {
-            console.warn(`[Groups] Direct thread encryption failed for ${recipient}:`, e);
+            console.warn(`[Groups] Direct thread encryption failed for ${recipient}`, e && e.code ? e.code : "UNKNOWN");
           }
         } else {
           console.warn(`[Groups] Direct thread: no session with ${recipient}, refusing plaintext fallback`);
@@ -3651,7 +3658,7 @@ async function sendThreadReplyDirect(content, bypassThreatIntel = false) {
       try {
         await startX3dhSession(currentChatUsid);
       } catch (e) {
-        console.error("[E2EE] Direct thread reply session setup failed:", e);
+        console.error("[E2EE] Direct thread reply session setup failed", e && e.code ? e.code : "UNKNOWN");
       }
     }
 
@@ -3664,7 +3671,7 @@ async function sendThreadReplyDirect(content, bypassThreatIntel = false) {
     try {
       encrypted = await signalProtocol.encrypt(currentChatUsid, rawEnvelopeStr);
     } catch (e) {
-      console.error("[E2EE] Direct thread reply encryption failed:", e);
+      console.error("[E2EE] Direct thread reply encryption failed", e && e.code ? e.code : "UNKNOWN");
       showSnackbar("Encryption failed: thread reply not sent", "error");
       return;
     }
@@ -4039,7 +4046,7 @@ async function openGroupChat(groupId) {
   otherMembers.forEach((member) => {
     if (!signalProtocol.hasSession(member)) {
       console.log("[Groups] Starting background key exchange for member:", member);
-      startX3dhSession(member).catch((e) => console.warn("[Groups] Member session warm-up error:", e));
+      startX3dhSession(member).catch((e) => console.warn("[Groups] Member session warm-up error", e && e.code ? e.code : "UNKNOWN"));
     }
   });
 
