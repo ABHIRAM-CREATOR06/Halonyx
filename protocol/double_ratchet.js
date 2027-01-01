@@ -19,9 +19,13 @@ class DoubleRatchet {
     // Encrypt calls on different sessions are not serialized against each other.
     this._encryptQueue = Promise.resolve();
     this._ratchetInfo = new TextEncoder().encode('HalonyxRatchet');
+    // Identity-binding additional data: session version || IK_A || SIG_A || IK_B || SIG_B
+    // Set during initialize(); empty until keys are provided.
+    this.additionalData = new Uint8Array(0);
   }
 
-  async initialize(sharedSecret, remotePublicKeyBytes, isInitiator, initialDhKeyPair = null) {
+  async initialize(sharedSecret, remotePublicKeyBytes, isInitiator, initialDhKeyPair = null,
+      myIdentityPublicBytes, mySigningPublicBytes, theirIdentityPublicBytes, theirSigningPublicBytes) {
     this.rootKey = sharedSecret;
     const kp = initialDhKeyPair || await this.crypto.generateDhKeyPair();
     this.dhPrivateKey = kp.privateKey; this.dhPublicKeyBytes = kp.publicKeyBytes;
@@ -29,6 +33,41 @@ class DoubleRatchet {
       const [root, send] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remotePublicKeyBytes));
       this.rootKey = root; this.sendingChainKey = send;
     } else this._pendingRemoteKey = remotePublicKeyBytes;
+
+    // Build identity-binding additional data when all four keys are provided.
+    // AD = session version(1) || IK_A(32) || SIG_A(32) || IK_B(32) || SIG_B(32) = 129 bytes.
+    // Initiator's keys first, then responder's keys.
+    if (myIdentityPublicBytes || mySigningPublicBytes || theirIdentityPublicBytes || theirSigningPublicBytes) {
+      if (!myIdentityPublicBytes || !mySigningPublicBytes || !theirIdentityPublicBytes || !theirSigningPublicBytes) {
+        throw new Error('[DR] All four identity/signing keys must be provided together');
+      }
+      for (const [name, bytes] of [
+        ['myIdentityPublicBytes', myIdentityPublicBytes],
+        ['mySigningPublicBytes', mySigningPublicBytes],
+        ['theirIdentityPublicBytes', theirIdentityPublicBytes],
+        ['theirSigningPublicBytes', theirSigningPublicBytes],
+      ]) {
+        if (!(bytes instanceof Uint8Array) || bytes.length !== 32) {
+          throw new Error(`[DR] ${name} must be exactly 32 bytes`);
+        }
+      }
+      const ad = new Uint8Array(129);
+      ad[0] = 3; // session version
+      if (isInitiator) {
+        // AD = version || IK_A || SIG_A || IK_B || SIG_B  (my keys first)
+        ad.set(myIdentityPublicBytes, 1);
+        ad.set(mySigningPublicBytes, 33);
+        ad.set(theirIdentityPublicBytes, 65);
+        ad.set(theirSigningPublicBytes, 97);
+      } else {
+        // AD = version || IK_A || SIG_A || IK_B || SIG_B  (their keys first = initiator's keys first)
+        ad.set(theirIdentityPublicBytes, 1);
+        ad.set(theirSigningPublicBytes, 33);
+        ad.set(myIdentityPublicBytes, 65);
+        ad.set(mySigningPublicBytes, 97);
+      }
+      this.additionalData = ad;
+    }
   }
 
   async _kdfRootKey(rootKey, dhOutput) {
@@ -69,9 +108,14 @@ class DoubleRatchet {
     const dh = header.dhPublicKeyBytes, iv = header.iv;
     if (!(dh instanceof Uint8Array) || dh.length !== 32 || !(iv instanceof Uint8Array) || iv.length !== 12 ||
       !Number.isInteger(header.pn) || header.pn < 0 || header.pn > 0xffffffff ||
-      !Number.isInteger(header.n) || header.n < 0 || header.n > 0xffffffff || header.v !== 2) throw new Error('[DR] Invalid header');
-    const out = new Uint8Array(53), view = new DataView(out.buffer);
-    out[0] = 2; out.set(dh, 1); view.setUint32(33, header.pn); view.setUint32(37, header.n); out.set(iv, 41); return out;
+      !Number.isInteger(header.n) || header.n < 0 || header.n > 0xffffffff || header.v !== 3) throw new Error('[DR] Invalid header');
+    const headerBytes = new Uint8Array(53), view = new DataView(headerBytes.buffer);
+    headerBytes[0] = 3; headerBytes.set(dh, 1); view.setUint32(33, header.pn); view.setUint32(37, header.n); headerBytes.set(iv, 41);
+    // additionalData || header: binds identity keys into every AEAD operation
+    const out = new Uint8Array(this.additionalData.length + headerBytes.length);
+    out.set(this.additionalData, 0);
+    out.set(headerBytes, this.additionalData.length);
+    return out;
   }
 
   async encrypt(plaintext) {
@@ -96,7 +140,7 @@ class DoubleRatchet {
     if (this.Ns > 0xffffffff || this.PN > 0xffffffff) throw new Error('[DR] Message counter exhausted');
     const n = this.Ns++, pn = this.PN;
     const [key, next] = await this._kdfChainKey(this.sendingChainKey); this.sendingChainKey = next;
-    const iv = this.crypto.generateNonce(12), header = { v: 2, dhPublicKeyBytes: this.dhPublicKeyBytes, pn, n, iv };
+    const iv = this.crypto.generateNonce(12), header = { v: 3, dhPublicKeyBytes: this.dhPublicKeyBytes, pn, n, iv };
     const data = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : plaintext;
     return { header, ciphertext: await this.crypto.encrypt(data, key, iv, this._aad(header)) };
   }
@@ -107,7 +151,7 @@ class DoubleRatchet {
   }
   async _decryptTransactional(message) {
     const snapshot = this.getState();
-    this.restoreState({ ...snapshot, skippedKeys: snapshot.skippedKeys.map(e => ({ ...e })), version: 4 });
+    this.restoreState({ ...snapshot, skippedKeys: snapshot.skippedKeys.map(e => ({ ...e })) });
     try {
       const { header, ciphertext } = message; const aad = this._aad(header);
       this._pruneExpired();
@@ -135,17 +179,19 @@ class DoubleRatchet {
 
   getState() {
     this._pruneExpired();
-    return { version: 4, rootKey: this.rootKey, sendingChainKey: this.sendingChainKey, receivingChainKey: this.receivingChainKey,
+    return { version: 5, rootKey: this.rootKey, sendingChainKey: this.sendingChainKey, receivingChainKey: this.receivingChainKey,
       dhPublicKeyBytes: this.dhPublicKeyBytes, dhPrivateKey: this.dhPrivateKey, _lastPeerRatchetKey: this._lastPeerRatchetKey,
       _pendingRemoteKey: this._pendingRemoteKey, Ns: this.Ns, Nr: this.Nr, PN: this.PN,
+      additionalData: this.additionalData,
       skippedKeys: Array.from(this.skippedKeys.values(), e => ({ ...e })) };
   }
   restoreState(state) {
-    if (!state || state.version !== 4) throw new Error('[DR] Unsupported ratchet state version; session setup required');
+    if (!state || state.version !== 5) throw new Error('[DR] Unsupported ratchet state version; session setup required');
     if (![state.Ns, state.Nr, state.PN].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) || !Array.isArray(state.skippedKeys)) throw new Error('[DR] Malformed ratchet state');
     this.rootKey = state.rootKey; this.sendingChainKey = state.sendingChainKey; this.receivingChainKey = state.receivingChainKey;
     this.dhPublicKeyBytes = state.dhPublicKeyBytes; this.dhPrivateKey = state.dhPrivateKey; this._lastPeerRatchetKey = state._lastPeerRatchetKey;
     this._pendingRemoteKey = state._pendingRemoteKey; this.Ns = state.Ns; this.Nr = state.Nr; this.PN = state.PN;
+    this.additionalData = state.additionalData || new Uint8Array(0);
     this.skippedKeys = new Map(state.skippedKeys.map(e => [this._keyId(e.dhPublicKeyBytes, e.n), { ...e }]));
     this._pruneExpired();
   }
