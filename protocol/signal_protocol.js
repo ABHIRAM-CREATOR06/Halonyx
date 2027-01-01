@@ -117,7 +117,7 @@ class SignalProtocol {
 
   _validateRatchetState(state) {
     const bytes = (value, optional = false) => optional && value == null || value instanceof Uint8Array && value.length === 32;
-    if (!state || state.version !== 4 || !bytes(state.rootKey) || !bytes(state.dhPublicKeyBytes) ||
+    if (!state || state.version !== 5 || !bytes(state.rootKey) || !bytes(state.dhPublicKeyBytes) ||
         !bytes(state.sendingChainKey, true) || !bytes(state.receivingChainKey, true) ||
         !bytes(state._lastPeerRatchetKey, true) || !bytes(state._pendingRemoteKey, true) ||
         ![state.Ns, state.Nr, state.PN].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
@@ -331,6 +331,17 @@ class SignalProtocol {
 
     const peerBundle = await this._fetchPeerBundle(peerUsid);
 
+    // Key pinning: reject if peer's identity or signing key changed since last session
+    const prevMeta = this._sessionMeta.get(peerUsid);
+    if (prevMeta) {
+      if (!this.crypto.constantTimeEquals(prevMeta.peerIdentityPublicBytes, peerBundle.identityPublicBytes)) {
+        throw new Error('[Signal] Peer identity key changed since last session; rejecting');
+      }
+      if (prevMeta.peerSigningPublicBytes && !this.crypto.constantTimeEquals(prevMeta.peerSigningPublicBytes, peerBundle.signingPublicBytes)) {
+        throw new Error('[Signal] Peer signing key changed since last session; rejecting');
+      }
+    }
+
     let theirOpkBytes = null;
     let opkId = null;
     if (peerBundle.opk && peerBundle.opk.publicKey) {
@@ -355,9 +366,15 @@ class SignalProtocol {
 
     // Initialize Double Ratchet (initiator)
     const dr = new DoubleRatchet(this.crypto);
-    await dr.initialize(sharedSecret, peerBundle.signedPreKeyPublicBytes, true);
+    await dr.initialize(sharedSecret, peerBundle.signedPreKeyPublicBytes, true,
+      null,
+      this.identity.identityPublicBytes,
+      this.identity.signingPublicBytes,
+      peerBundle.identityPublicBytes,
+      peerBundle.signingPublicBytes,
+    );
     this.sessions.set(peerUsid, dr);
-    this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: peerBundle.identityPublicBytes });
+    this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: peerBundle.identityPublicBytes, peerSigningPublicBytes: peerBundle.signingPublicBytes });
     await this.idb.saveSession(peerUsid, dr.getState());
 
     console.log(`[Signal] Session opened with ${peerUsid.substring(0,12)}… (${usedOpk ? '4-DH' : '3-DH fallback'})`);
@@ -387,6 +404,19 @@ class SignalProtocol {
     // silently returning. The caller decides whether to replace.
     if (this.sessions.has(peerUsid)) {
       return { status: "existing", peerUsid };
+    }
+
+    // Key pinning: reject if peer's identity or signing key changed since last session
+    const prevMeta = this._sessionMeta.get(peerUsid);
+    if (prevMeta) {
+      const theirIdentityPublicBytes = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
+      const theirSigningPublic = this.crypto.base64ToBuffer(msg.senderSigningPublic);
+      if (!this.crypto.constantTimeEquals(prevMeta.peerIdentityPublicBytes, theirIdentityPublicBytes)) {
+        throw new Error('[Signal] Peer identity key changed since last session; rejecting');
+      }
+      if (prevMeta.peerSigningPublicBytes && !this.crypto.constantTimeEquals(prevMeta.peerSigningPublicBytes, theirSigningPublic)) {
+        throw new Error('[Signal] Peer signing key changed since last session; rejecting');
+      }
     }
 
     const theirIdentityPublicBytes  = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
@@ -438,9 +468,13 @@ class SignalProtocol {
         privateKey: this.identity.signedPreKeyPrivate,
         publicKeyBytes: this.identity.signedPreKeyPublicBytes,
       },
+      this.identity.identityPublicBytes,
+      this.identity.signingPublicBytes,
+      theirIdentityPublicBytes,
+      theirSigningPublic,
     );
     this.sessions.set(peerUsid, dr);
-    this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: theirIdentityPublicBytes });
+    this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: theirIdentityPublicBytes, peerSigningPublicBytes: theirSigningPublic });
     await this.idb.saveSession(peerUsid, dr.getState());
 
     if (opkIdx !== -1) {
@@ -495,7 +529,7 @@ class SignalProtocol {
 
     const h = wireMsg?.header;
     const validCounter = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
-    if (!h || h.v !== 2 || !validCounter(h.pn) || !validCounter(h.n) || typeof h.dhPublicKeyBytes !== 'string' || typeof h.iv !== 'string' || typeof wireMsg.ciphertext !== 'string') {
+    if (!h || h.v !== 3 || !validCounter(h.pn) || !validCounter(h.n) || typeof h.dhPublicKeyBytes !== 'string' || typeof h.iv !== 'string' || typeof wireMsg.ciphertext !== 'string') {
       throw new Error('[Signal] Malformed encrypted message header');
     }
     const msg = {
@@ -550,14 +584,21 @@ class SignalProtocol {
     if (!session || !session.peerIdentityPublicBytes)
       throw new Error('[Signal] No session or missing peer identity key');
 
-    const myKey   = this.identity.identityPublicBytes;
-    const peerKey = session.peerIdentityPublicBytes;
+    const myIK   = this.identity.identityPublicBytes;
+    const mySIG  = this.identity.signingPublicBytes;
+    const peerIK = session.peerIdentityPublicBytes;
+    const peerSIG = session.peerSigningPublicBytes;
 
-    // Canonical order: lexicographically smaller key goes first
-    const cmp = this._compareBytes(myKey, peerKey);
-    const [keyA, keyB] = cmp <= 0 ? [myKey, peerKey] : [peerKey, myKey];
+    // Include both signing keys when available; fall back to identity-only
+    // for sessions established before this change.
+    const keys = peerSIG ? [myIK, mySIG, peerIK, peerSIG] : [myIK, peerIK];
+    keys.sort((a, b) => {
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) { if (a[i] !== b[i]) return a[i] - b[i]; }
+      return a.length - b.length;
+    });
 
-    const ikm  = this.crypto.concatArrays(keyA, keyB);
+    const ikm  = this.crypto.concatArrays(...keys);
     const salt = new Uint8Array(32);
     const info = new TextEncoder().encode('HalonyxSafetyNumber');
     const out  = await this.crypto.hkdf(ikm, salt, info, 30);
