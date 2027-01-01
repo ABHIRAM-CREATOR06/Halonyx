@@ -2,7 +2,7 @@
 
 **Project:** Halonyx Secure Messaging Application
 **Document Type:** Data Threat Analysis
-**Date:** 2026-07-18
+**Date:** 2026-12-31
 
 ---
 
