@@ -231,15 +231,19 @@ test("REST key-management routes", async (t) => {
     );
   });
 
-  await t.test("GET /keys/:hashedUsid is publicly accessible", async () => {
-    const res = await h.request("GET", `/keys/${alice.hashedUsid}`);
+  await t.test("GET /keys/:hashedUsid requires authentication", async () => {
+    const res = await h.request("GET", `/keys/${alice.hashedUsid}`, {
+      token: alice.token,
+    });
 
     assert.equal(res.status, 200);
     assert.ok(res.json.bundle);
   });
 
   await t.test("GET /keys/:hashedUsid returns 404 for an unknown user", async () => {
-    const res = await h.request("GET", `/keys/${"a".repeat(64)}`);
+    const res = await h.request("GET", `/keys/${"a".repeat(64)}`, {
+      token: alice.token,
+    });
 
     assert.equal(res.status, 404);
   });
@@ -317,7 +321,9 @@ test("REST key-management routes", async (t) => {
       [bob.hashedUsid, JSON.stringify(bundle), Date.now()],
     );
 
-    const res = await h.request("GET", `/keys/${bob.hashedUsid}`);
+    const res = await h.request("GET", `/keys/${bob.hashedUsid}`, {
+      token: bob.token,
+    });
 
     assert.equal(res.status, 200);
     assert.equal(res.json.opk.id, 1);
@@ -350,8 +356,8 @@ test("REST key-management routes", async (t) => {
     );
 
     const [first, second] = await Promise.all([
-      h.request("GET", `/keys/${bob.hashedUsid}`),
-      h.request("GET", `/keys/${bob.hashedUsid}`),
+      h.request("GET", `/keys/${bob.hashedUsid}`, { token: bob.token }),
+      h.request("GET", `/keys/${bob.hashedUsid}`, { token: bob.token }),
     ]);
 
     assert.equal(first.status, 200);

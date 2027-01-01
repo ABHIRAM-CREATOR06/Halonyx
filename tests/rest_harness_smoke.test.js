@@ -85,7 +85,10 @@ describe("REST test harness", () => {
     assert.equal(protectedRoute.status, 401);
     assert.equal(protectedRoute.json.error, "No token");
 
-    const publicRoute = await harness.request("GET", `/keys/${"0".repeat(64)}`);
+    const alice = await harness.createUser();
+    const publicRoute = await harness.request("GET", `/keys/${"0".repeat(64)}`, {
+      token: alice.token,
+    });
     assert.equal(publicRoute.status, 404);
     assert.equal(publicRoute.json.error, "Key bundle not found");
   });
