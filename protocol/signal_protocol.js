@@ -516,8 +516,10 @@ class SignalProtocol {
 
     const result = await dr.encrypt(plaintext);
 
-    // Persist updated ratchet state after every encrypt
-    await this.idb.saveSession(peerUsid, dr.getState());
+    // Persist updated ratchet state after every encrypt (only if account is bound)
+    if (this.idb.userId) {
+      await this.idb.saveSession(peerUsid, dr.getState());
+    }
 
     // Encode for wire transmission
     return {
@@ -560,8 +562,10 @@ class SignalProtocol {
 
     const plaintext = await dr.decrypt(msg);
 
-    // Persist updated ratchet state after every decrypt
-    await this.idb.saveSession(peerUsid, dr.getState());
+    // Persist updated ratchet state after every decrypt (only if account is bound)
+    if (this.idb.userId) {
+      await this.idb.saveSession(peerUsid, dr.getState());
+    }
 
     return plaintext;
   }
