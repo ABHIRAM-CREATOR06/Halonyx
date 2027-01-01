@@ -331,12 +331,69 @@ Error handlers logged raw error objects, error messages, and stack traces, poten
 
 ---
 
+### F-4: `GET /keys/:hashedUsid` lacks authentication — key bundle can be spoofed
+
+| Field | Value |
+|-------|-------|
+| **Severity** | High |
+| **Status** | Fixed |
+| **Commit** | `bb3489e fix(auth): require authentication for GET /keys/:hashedUsid (fixes #35)` |
+| **Files** | `backend/server.js` |
+
+#### Description
+
+`GET /keys/:hashedUsid` returned a peer's public key bundle with no authentication. An attacker controlling the relay could substitute their own key bundle for the victim's, causing Alice to run X3DH with the attacker's keys — full E2EE compromise. The endpoint accepted any request with no `Authorization` header.
+
+#### Attack scenario
+
+1. Attacker controls the relay or network between Alice and Bob.
+2. When Alice fetches Bob's key bundle, the relay substitutes the attacker's identity and signed pre-key bundle.
+3. Alice runs X3DH with the attacker's keys, establishing a session the attacker can decrypt.
+
+**Impact:** Full compromise of E2EE confidentiality for the targeted conversation via key substitution.
+
+#### Fix
+
+Added `authenticate` middleware to `app.get("/keys/:hashedUsid", ...)` so only authenticated peers can fetch key bundles.
+
+---
+
+### F-5: Identity keys not bound into Double Ratchet AEAD
+
+| Field | Value |
+|-------|-------|
+| **Severity** | High |
+| **Status** | Fixed |
+| **Commit** | `0b72312 fix(auth): enforce per-peer rate limits for message and x3dh_init WebSocket events (fixes #42)` |
+| **Files** | `frontend/js/app.js`, `protocol/double_ratchet.js`, `protocol/signal_protocol.js` |
+
+#### Description
+
+The Double Ratchet AEAD additional data covered only WebSocket header fields (ephemeral public key, counters, IV) — not the long-term identity or signing keys. If an attacker substituted either peer's identity or signing key during X3DH setup, they could establish a valid Double Ratchet session that both peers would accept, enabling a transparent man-in-the-middle attack.
+
+#### Attack scenario
+
+1. Attacker intercepts X3DH `x3dh_init` and substitutes their own identity public key and signing public key.
+2. Responder derives a session key bound to the attacker's keys.
+3. Responder's safety number check fails unless they manually compare — but most users won't notice.
+4. Attacker reads and re-encrypts all messages transparently.
+
+#### Fix
+
+- Added `additionalData` to Double Ratchet: `AD = session_version(1 byte) || IK_A(32) || SIG_A(32) || IK_B(32) || SIG_B(32)` = 129 bytes, initiator's keys first.
+- Every `x3dh_init` frame and every `message` frame now uses `AD || header` as the AEAD additional data.
+- If either peer's identity or signing key changes, decryption fails — forcing re-verification via safety numbers.
+- Header version bumped from 2 to 3; version 2 messages are rejected.
+- Both sides derive identical AD during `X3DH.init()`, stored with ratchet state (version 5).
+
+---
+
 ## Hardening Recommendations
 
 | # | Recommendation | Priority |
 |---|---------------|----------|
 | H-1 | Bound skipped-key storage and per-chain derivation work (O-1 / T-26) | Implemented: 2000-entry oldest-first eviction, seven-day expiry, 1000 per-chain gap limit |
-| H-2 | Add per-peer WebSocket message rate limiting (O-2) | High |
+| H-2 | Add per-peer WebSocket message rate limiting (O-2) | High | Implemented: per-peer fixed-window rate limiter (30 msg/10s, 8 x3dh_init/60s per peer) in `frontend/js/app.js` |
 | H-3 | Add recovery cooldown and max attempts (O-3) | Implemented: per-peer 3-attempt/60s window with 10s cooldown; successful handshake resets counter; manual "Reset secure session" unblocks |
 | H-4 | Add session generation/integrity check on persisted state restore (O-5) | Medium |
 | H-5 | Generic cryptographic error messages (O-6) | Low | Implemented: stable error codes (DR_AUTH_FAILED, DR_COUNTER, X3DH_BAD_SIGNATURE, etc.), Express error middleware returns fixed JSON, all error logging uses category-only codes |
@@ -363,7 +420,10 @@ Error handlers logged raw error objects, error messages, and stack traces, poten
 
 | File | Role |
 |------|------|
-| `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt — **F-1, O-1, O-6 fixed** |
-| `frontend/js/app.js` | WebSocket message handling — **F-2, O-2 and O-3 fixed**, O-4 open |
-| `protocol/signal_protocol.js` | Protocol coordinator — version 2 counters/AAD and version 4 session loading |
+| `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt - **F-1, O-1, O-6 fixed; F-5 fixed** |
+| `frontend/js/app.js` | WebSocket message handling - **F-2, O-2 and O-3 fixed**, O-4 open; **F-4, F-5 fixed** |
+| `protocol/signal_protocol.js` | Protocol coordinator - **F-3, F-4 fixed**; version 2 counters/AAD and version 4 session loading |
+| `backend/server.js` | REST API and WebSocket server - **F-4 fixed** |
 | `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |
+| `tests/x3dh_opk_consumption.test.js` | Rate limiting and OPK consumption tests |
+| `tests/error_exposure.test.js` | Error exposure tests for F-3, F-4, F-5 |

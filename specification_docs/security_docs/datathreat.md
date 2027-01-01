@@ -441,6 +441,7 @@ When Alice fetches Bob's public key to initiate X3DH, she calls `GET /pubkey/:ha
 - Have users sign their public key with their identity key and verify the signature client-side before using the bundle.
 - Use a transparency log (key server with append-only audit) to detect key substitution.
 - **Note:** Safety Numbers UI implemented — allows out-of-band fingerprint verification. Formal pre-key signature verification (Ed25519) not yet wired into X3DH verification step.
+- **Note:** GET /keys/:hashedUsid now requires authentication (authenticate middleware), preventing an unauthenticated relay from substituting key bundles. Fetching a peer's key bundle requires a valid JWT bound to the caller's account.
 
 **Status:** ⚡ Partially mitigated.
 
