@@ -531,7 +531,7 @@ app.post("/add-contact", authenticate, (req, res) => {
               [req.user.userId, hashed],
               function (err) {
                 if (err) {
-                  console.error("[Add Contact] Insert error:", err);
+                  console.error("[Add Contact] Insert error");
                   return res.status(400).json({
                     error: "Failed to add contact. Please try again.",
                   });
@@ -558,7 +558,7 @@ app.post("/add-contact", authenticate, (req, res) => {
               [req.user.userId, hashed],
               (err) => {
                 if (err) {
-                  console.error("[Add Contact] Error removing duplicate:", err);
+                  console.error("[Add Contact] Error removing duplicate");
                   return res.status(500).json({
                     error: "Failed to process duplicate contact",
                   });
@@ -664,7 +664,7 @@ app.post("/cleanup-duplicates", authenticate, (req, res) => {
         [req.user.userId, ...toDelete],
         function (err) {
           if (err) {
-            console.error("[Cleanup Duplicates] Delete error:", err);
+            console.error("[Cleanup Duplicates] Delete error");
             return res.status(500).json({
               error: "Failed to clean up duplicates",
             });
@@ -738,7 +738,7 @@ app.post("/cleanup-all-duplicates", authenticate, (req, res) => {
         toDelete,
         function (err) {
           if (err) {
-            console.error("[Cleanup All Duplicates] Delete error:", err);
+            console.error("[Cleanup All Duplicates] Delete error");
             return res.status(500).json({
               error: "Failed to clean up duplicates",
             });
@@ -791,7 +791,7 @@ app.post("/keys/upload", authenticate, uploadLimiter, (req, res) => {
       }
     });
   })).then(() => res.json({ message: "Key bundle stored" })).catch((err) => {
-    console.error("[Keys] Failed to store key bundle:", err.message);
+    console.error("[Keys] Failed to store key bundle");
     res.status(500).json({ error: "Failed to store key bundle" });
   });
 });
@@ -822,13 +822,13 @@ app.post("/keys/replenish", authenticate, uploadLimiter, (req, res) => {
     if (result.missing) return res.status(404).json({ error: "Key bundle not found" });
     res.json({ message: "Pre-keys replenished", count: result.count });
   }).catch((err) => {
-    console.error("[Keys] Failed to update key bundle:", err.message);
+    console.error("[Keys] Failed to update key bundle");
     res.status(500).json({ error: "Failed to update key bundle" });
   });
 });
 
-// GET /keys/:hashedUsid — fetch a peer's public key bundle (and dispense one OPK if available)
-app.get("/keys/:hashedUsid", (req, res) => {
+// GET /keys/:hashedUsid - fetch a peer's public key bundle (and dispense one OPK if available)
+app.get("/keys/:hashedUsid", authenticate, (req, res) => {
   const rawParam = req.params.hashedUsid || "";
   const clean = rawParam.trim().toLowerCase().replace(/^0x/, "");
   const candidates = [...new Set([clean, hashUSID(clean)])];
@@ -864,7 +864,7 @@ app.get("/keys/:hashedUsid", (req, res) => {
     if (result.missing) return res.status(404).json({ error: "Key bundle not found" });
     res.json(result);
   }).catch((err) => {
-    console.error("[Keys] Failed to fetch key bundle:", err.message);
+    console.error("[Keys] Failed to fetch key bundle");
     res.status(500).json({ error: "Failed to fetch key bundle" });
   });
 });
@@ -1181,7 +1181,7 @@ wss.on("connection", (ws) => {
                   "DELETE FROM mailbox WHERE recipient_hashed_usid = ?",
                   [canonicalHashedUsid],
                   (delErr) => {
-                    if (delErr) console.error("[Mailbox] Failed to purge mailbox:", delErr);
+                    if (delErr) console.error("[Mailbox] Failed to purge mailbox");
                     else console.log(`[Mailbox] Purged ${pending.length} message(s) for ${canonicalHashedUsid.substring(0, 8)}...`);
                   }
                 );
@@ -1316,7 +1316,7 @@ wss.on("connection", (ws) => {
             "INSERT INTO mailbox (recipient_hashed_usid, sender_hashed_usid, content) VALUES (?, ?, ?)",
             [canonicalTo, userHashedUsid, storeContent],
             (mbErr) => {
-              if (mbErr) console.error("[Mailbox] Failed to queue x3dh_init:", mbErr);
+              if (mbErr) console.error("[Mailbox] Failed to queue x3dh_init");
               else console.log(`[Mailbox] Queued x3dh_init for offline recipient ${canonicalTo.substring(0, 8)}`);
             }
           );
@@ -1352,11 +1352,11 @@ wss.on("connection", (ws) => {
           }),
         );
         udpServer.send(udpMessage, UDP_PORT, "localhost", (err) => {
-          if (err) console.error("[UDP] Bridge Error:", err);
+          if (err) console.error("[UDP] Bridge Error");
         });
       }
     } catch (e) {
-      console.error("[WS] Message Error:", e);
+      console.error("[WS] Message Error");
     }
   });
 
@@ -1440,7 +1440,7 @@ udpServer.on("message", (msg, rinfo) => {
     });
     console.log(`[UDP] Broadcast delivered to ${delivered} client(s) from ${srcKey}`);
   } catch (e) {
-    console.error(`[UDP] Malformed packet from ${srcKey}:`, e.message);
+    console.error("[UDP] Malformed packet from peer");
   }
 });
 
@@ -1484,13 +1484,29 @@ app.use(
 );
 
 app.use(express.static(path.join(__dirname, "..", "frontend"), { etag: false, lastModified: false }));
+// Error middleware — must be LAST. Returns a generic JSON response and logs
+// only a category, never error details, stack traces, or request content.
+app.use((err, req, res, next) => {
+  console.error("[SERVER] Internal error");
+  const status = err.status || err.statusCode || 500;
+  let code = "UNKNOWN";
+  let message = "Internal server error";
+  if (status === 400 && err.type === "entity.parse.failed") {
+    code = "MALFORMED_JSON";
+    message = "Invalid request body";
+  } else if (status >= 400 && status < 500) {
+    code = "INVALID_REQUEST";
+    message = "Invalid request";
+  }
+  res.status(status).json({ code, error: message });
+});
 const PORT = process.env.PORT || 3000;
 if (require.main === module) {
   dbReady.then(() => {
     udpServer.bind(UDP_PORT, "127.0.0.1");
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
   }).catch(async (error) => {
-    console.error("[DB] Initialization failed:", error);
+    console.error("[DB] Initialization failed");
     await Promise.all([db, idDb, keyDb].map((database) => new Promise((resolve) => database.close(() => resolve()))));
     process.exitCode = 1;
   });

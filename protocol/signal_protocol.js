@@ -14,6 +14,21 @@
  *   const enc = await sp.encrypt(peerUsid, 'hello');   // → { header, ciphertext }
  *   const txt = await sp.decrypt(peerUsid, enc);        // → 'hello'
  */
+
+const CryptoUtils = require("./crypto_utils");
+const X3DH = require("./x3dh");
+const IDBKeyStore = require("./idb_key_store");
+
+// Crypto error codes — stable identifiers logged instead of error messages,
+// so no sensitive details leak into logs.
+class X3DH_Error extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "X3DH_Error";
+  }
+}
+
 class SignalProtocol {
   constructor() {
     this.crypto   = new CryptoUtils();
@@ -307,7 +322,7 @@ class SignalProtocol {
 
   async _fetchPeerBundle(peerUsid) {
     const res = await fetch(`/keys/${encodeURIComponent(peerUsid)}`);
-    if (!res.ok) throw new Error(`[Signal] No key bundle for peer ${peerUsid.substring(0, 12)}`);
+    if (!res.ok) throw new X3DH_Error('X3DH_BAD_OPK', 'No key bundle for peer');
     const { bundle, opk } = await res.json();
     const decoded = this.x3dh.decodePublicBundle(bundle);
     decoded.opk = opk || null;
@@ -412,10 +427,10 @@ class SignalProtocol {
       const theirIdentityPublicBytes = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
       const theirSigningPublic = this.crypto.base64ToBuffer(msg.senderSigningPublic);
       if (!this.crypto.constantTimeEquals(prevMeta.peerIdentityPublicBytes, theirIdentityPublicBytes)) {
-        throw new Error('[Signal] Peer identity key changed since last session; rejecting');
+        throw new X3DH_Error('X3DH_BAD_IDENTITY', 'Peer identity key changed since last session; rejecting');
       }
       if (prevMeta.peerSigningPublicBytes && !this.crypto.constantTimeEquals(prevMeta.peerSigningPublicBytes, theirSigningPublic)) {
-        throw new Error('[Signal] Peer signing key changed since last session; rejecting');
+        throw new X3DH_Error('X3DH_BAD_SIGNATURE', 'Peer signing key changed since last session; rejecting');
       }
     }
 
@@ -427,7 +442,7 @@ class SignalProtocol {
     const theirSpkSignature   = this.crypto.base64ToBuffer(msg.senderSpkSignature);
     const theirSigningPublic  = this.crypto.base64ToBuffer(msg.senderSigningPublic);
     const valid = await this.crypto.verifyEd25519(theirSpkPublicBytes, theirSpkSignature, theirSigningPublic);
-    if (!valid) throw new Error('[Signal] Peer SPK signature invalid — rejecting session');
+    if (!valid) throw new X3DH_Error('X3DH_BAD_SIGNATURE', 'Peer SPK signature invalid — rejecting session');
 
     // Look up one-time prekey if initiator used DH4 (consume only after session succeeds)
     let myOpkPrivate = null;
@@ -441,7 +456,7 @@ class SignalProtocol {
       }
     }
     if (msg.opkId !== undefined && msg.opkId !== null && !myOpkPrivate) {
-      throw new Error('[Signal] One-time pre-key unavailable; rejecting mismatched X3DH session');
+      throw new X3DH_Error('X3DH_BAD_OPK', 'One-time pre-key unavailable; rejecting mismatched X3DH session');
     }
 
     // X3DH — responder path (4-DH if OPK was matched, else 3-DH fallback)
@@ -497,12 +512,14 @@ class SignalProtocol {
    */
   async encrypt(peerUsid, plaintext) {
     const dr = this.sessions.get(peerUsid);
-    if (!dr) throw new Error(`[Signal] No session with ${peerUsid}`);
+    if (!dr) { const e = new Error('[Signal] No session with peer'); e.code = 'SIGNAL_NO_SESSION'; throw e; }
 
     const result = await dr.encrypt(plaintext);
 
-    // Persist updated ratchet state after every encrypt
-    await this.idb.saveSession(peerUsid, dr.getState());
+    // Persist updated ratchet state after every encrypt (only if account is bound)
+    if (this.idb.userId) {
+      await this.idb.saveSession(peerUsid, dr.getState());
+    }
 
     // Encode for wire transmission
     return {
@@ -525,7 +542,7 @@ class SignalProtocol {
    */
   async decrypt(peerUsid, wireMsg) {
     const dr = this.sessions.get(peerUsid);
-    if (!dr) throw new Error(`[Signal] No session with ${peerUsid}`);
+    if (!dr) { const e = new Error('[Signal] No session with peer'); e.code = 'SIGNAL_NO_SESSION'; throw e; }
 
     const h = wireMsg?.header;
     const validCounter = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
@@ -545,8 +562,10 @@ class SignalProtocol {
 
     const plaintext = await dr.decrypt(msg);
 
-    // Persist updated ratchet state after every decrypt
-    await this.idb.saveSession(peerUsid, dr.getState());
+    // Persist updated ratchet state after every decrypt (only if account is bound)
+    if (this.idb.userId) {
+      await this.idb.saveSession(peerUsid, dr.getState());
+    }
 
     return plaintext;
   }

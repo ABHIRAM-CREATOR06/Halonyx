@@ -1,4 +1,15 @@
 /** Signal Double Ratchet with bounded, expiring skipped message keys. */
+
+// Crypto error codes — stable identifiers logged instead of error messages,
+// so no sensitive details leak into logs.
+class DR_Error extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "DR_Error";
+  }
+}
+
 class DoubleRatchet {
   static MAX_SKIP = 1000;
   static MAX_CACHED_SKIPPED_KEYS = 2000;
@@ -39,7 +50,7 @@ class DoubleRatchet {
     // Initiator's keys first, then responder's keys.
     if (myIdentityPublicBytes || mySigningPublicBytes || theirIdentityPublicBytes || theirSigningPublicBytes) {
       if (!myIdentityPublicBytes || !mySigningPublicBytes || !theirIdentityPublicBytes || !theirSigningPublicBytes) {
-        throw new Error('[DR] All four identity/signing keys must be provided together');
+        throw new DR_Error('DR_AUTH_FAILED', 'All four identity/signing keys must be provided together');
       }
       for (const [name, bytes] of [
         ['myIdentityPublicBytes', myIdentityPublicBytes],
@@ -48,7 +59,7 @@ class DoubleRatchet {
         ['theirSigningPublicBytes', theirSigningPublicBytes],
       ]) {
         if (!(bytes instanceof Uint8Array) || bytes.length !== 32) {
-          throw new Error(`[DR] ${name} must be exactly 32 bytes`);
+          throw new DR_Error('DR_AUTH_FAILED', 'Invalid key length');
         }
       }
       const ad = new Uint8Array(129);
@@ -86,11 +97,11 @@ class DoubleRatchet {
     while (this.skippedKeys.size > DoubleRatchet.MAX_CACHED_SKIPPED_KEYS) this.skippedKeys.delete(this.skippedKeys.keys().next().value);
   }
   async _skipUntil(until, dh) {
-    if (!Number.isInteger(until) || until < 0 || until > 0xffffffff) throw new Error('[DR] Invalid message counter');
+    if (!Number.isInteger(until) || until < 0 || until > 0xffffffff) throw new DR_Error('DR_COUNTER', 'Invalid message counter');
     const gap = until - this.Nr;
-    if (gap < 0) throw new Error('[DR] Message counter was already consumed');
-    if (gap > DoubleRatchet.MAX_SKIP) throw new Error('[DR] Message gap exceeds limit');
-    if (gap && !this.receivingChainKey) throw new Error('[DR] No receiving chain key');
+    if (gap < 0) throw new DR_Error('DR_COUNTER', 'Message counter was already consumed');
+    if (gap > DoubleRatchet.MAX_SKIP) throw new DR_Error('DR_COUNTER', 'Message gap exceeds limit');
+    if (gap && !this.receivingChainKey) throw new DR_Error('DR_AUTH_FAILED', 'No receiving chain key');
     for (; this.Nr < until; this.Nr++) {
       const [key, next] = await this._kdfChainKey(this.receivingChainKey);
       this.receivingChainKey = next; this._cache(dh, this.Nr, key);
@@ -108,7 +119,7 @@ class DoubleRatchet {
     const dh = header.dhPublicKeyBytes, iv = header.iv;
     if (!(dh instanceof Uint8Array) || dh.length !== 32 || !(iv instanceof Uint8Array) || iv.length !== 12 ||
       !Number.isInteger(header.pn) || header.pn < 0 || header.pn > 0xffffffff ||
-      !Number.isInteger(header.n) || header.n < 0 || header.n > 0xffffffff || header.v !== 3) throw new Error('[DR] Invalid header');
+      !Number.isInteger(header.n) || header.n < 0 || header.n > 0xffffffff || header.v !== 3) throw new DR_Error('DR_BAD_HEADER', 'Invalid header');
     const headerBytes = new Uint8Array(53), view = new DataView(headerBytes.buffer);
     headerBytes[0] = 3; headerBytes.set(dh, 1); view.setUint32(33, header.pn); view.setUint32(37, header.n); headerBytes.set(iv, 41);
     // additionalData || header: binds identity keys into every AEAD operation
@@ -136,8 +147,8 @@ class DoubleRatchet {
       const [r2, send] = await this._kdfRootKey(this.rootKey, await this.crypto.deriveBits(this.dhPrivateKey, remote));
       this.rootKey = r2; this.sendingChainKey = send; this._pendingRemoteKey = null;
     }
-    if (!this.sendingChainKey) throw new Error('[DR] Not initialized for sending');
-    if (this.Ns > 0xffffffff || this.PN > 0xffffffff) throw new Error('[DR] Message counter exhausted');
+    if (!this.sendingChainKey) throw new DR_Error('DR_AUTH_FAILED', 'Not initialized for sending');
+    if (this.Ns > 0xffffffff || this.PN > 0xffffffff) throw new DR_Error('DR_COUNTER', 'Message counter exhausted');
     const n = this.Ns++, pn = this.PN;
     const [key, next] = await this._kdfChainKey(this.sendingChainKey); this.sendingChainKey = next;
     const iv = this.crypto.generateNonce(12), header = { v: 3, dhPublicKeyBytes: this.dhPublicKeyBytes, pn, n, iv };
@@ -173,6 +184,10 @@ class DoubleRatchet {
       return new TextDecoder().decode(plaintext);
     } catch (error) {
       this.restoreState(snapshot);
+      // Annotate AES-GCM authentication failures with DR_AUTH_FAILED
+      if (!error.code) {
+        throw new DR_Error('DR_AUTH_FAILED', error.message);
+      }
       throw error;
     }
   }
@@ -186,7 +201,7 @@ class DoubleRatchet {
       skippedKeys: Array.from(this.skippedKeys.values(), e => ({ ...e })) };
   }
   restoreState(state) {
-    if (!state || state.version !== 5) throw new Error('[DR] Unsupported ratchet state version; session setup required');
+    if (!state || state.version !== 5) throw new DR_Error('DR_AUTH_FAILED', 'Unsupported ratchet state version; session setup required');
     if (![state.Ns, state.Nr, state.PN].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) || !Array.isArray(state.skippedKeys)) throw new Error('[DR] Malformed ratchet state');
     this.rootKey = state.rootKey; this.sendingChainKey = state.sendingChainKey; this.receivingChainKey = state.receivingChainKey;
     this.dhPublicKeyBytes = state.dhPublicKeyBytes; this.dhPrivateKey = state.dhPrivateKey; this._lastPeerRatchetKey = state._lastPeerRatchetKey;
@@ -198,3 +213,5 @@ class DoubleRatchet {
 }
 if (typeof module !== 'undefined' && module.exports) module.exports = DoubleRatchet;
 else if (typeof window !== 'undefined') window.DoubleRatchet = DoubleRatchet;
+
+
