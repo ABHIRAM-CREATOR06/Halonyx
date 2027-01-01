@@ -827,8 +827,8 @@ app.post("/keys/replenish", authenticate, uploadLimiter, (req, res) => {
   });
 });
 
-// GET /keys/:hashedUsid — fetch a peer's public key bundle (and dispense one OPK if available)
-app.get("/keys/:hashedUsid", (req, res) => {
+// GET /keys/:hashedUsid - fetch a peer's public key bundle (and dispense one OPK if available)
+app.get("/keys/:hashedUsid", authenticate, (req, res) => {
   const rawParam = req.params.hashedUsid || "";
   const clean = rawParam.trim().toLowerCase().replace(/^0x/, "");
   const candidates = [...new Set([clean, hashUSID(clean)])];
