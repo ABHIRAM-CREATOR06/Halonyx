@@ -118,6 +118,40 @@ Removed the automatic `closeSession()` / `recoverSession()` call. Invalid messag
 }
 ```
 
+### O-4: X3DH tie-break can be abused to force session replacement
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Medium |
+| **Status** | Fixed |
+| **Commit** | `5c43c61 fix(x3dh): identity-key tie-break for session replacement (#21)` |
+| **Files** | `frontend/js/app.js`, `protocol/signal_protocol.js`, `protocol/idb_key_store.js`, `tests/x3dh_session_replacement.test.js` |
+
+#### Description
+
+The X3DH tie-break compared `localSessionId < data.sessionId` lexicographically, and on a lost tie-break `app.js` called `acceptSession()`, which returns `existing` and replaces nothing when a session already exists. With simultaneous initialization, both directions then failed with `DR_AUTH_FAILED` because each peer kept a session derived from a different ephemeral key. An attacker could force session replacement by sending an `x3dh_init` whose session ID compared greater than the victim's.
+
+#### Policy (issue #21)
+
+- Persist a session state, pending or confirmed. Pending means we sent an init and have received nothing valid. Confirmed means we accepted the peer's init or successfully decrypted from them.
+- An incoming init never replaces a confirmed session; only a manual reset does. This closes the original abuse: an established session cannot be torn down by a forged `x3dh_init`.
+- If pending, the init from the lower identity public key (byte order) wins. SessionId tie-breaking and the 10-second timer are removed; the comparison is deterministic and symmetric, so both peers reach the same winner.
+- The replacement is derived and persisted before the old session is discarded; any failure leaves the old session unchanged.
+- The loser re-encrypts and resends messages sent on the discarded session, without duplicates in the UI.
+- Accepted ephemeral keys are persisted and repeats ignored, also after reset.
+- A reset keeps pinned identity and signing keys; accepting changed keys is a separate, explicit user action.
+
+#### Why this works
+
+Both peers apply the same ordering to the same two identity public keys, so the lower-key peer wins on both sides and both converge on that peer's session. A confirmed session is never replaced, so a forged `x3dh_init` cannot disrupt an established handshake. Replacement is atomic (derive + persist before discard), so a failed replacement leaves the working pending session usable — there is no `DR_AUTH_FAILED` window.
+
+#### Remediation
+
+- `frontend/js/app.js`: `decideX3dhInit()` (pure, unit-tested) implements the pending/confirmed and identity-key tie-break decision, and the `x3dh_init` handler acts on it. `startX3dhSession()` no longer assigns a session ID or runs the 10-second timer. Replacing a pending session re-encrypts and resends messages sent on it (`resendMessagesOnNewSession`), updating history entries in place so nothing appears twice in the UI.
+- `protocol/signal_protocol.js`: `acceptSession()` never replaces an existing session and ignores repeats of an accepted ephemeral key. New `replaceSession()` atomically replaces a pending session (derive + persist before discard; confirmed sessions are rejected). Sessions are persisted as pending or confirmed; a successful decrypt confirms a session; `closeSession()` keeps pinned identity and signing keys across a reset.
+- `protocol/idb_key_store.js`: session records now persist the `pending`/`confirmed` status.
+- `tests/x3dh_session_replacement.test.js`: 22 tests using real `SignalProtocol` instances cover both delivery orders, late delivery after a reload, exactly-once pre-convergence messages, confirmed-session protection, failed-accept usability, replay-after-reset, and changed-key-after-reset. All pass.
+
 ---
 
 ## Open Issues
@@ -218,37 +252,6 @@ Added per-peer recovery throttling in `frontend/js/app.js`, enforced inside `rec
 #### Tests
 
 `tests/recovery_throttle.test.js` — 12 tests covering limit boundaries, cooldown enforcement, window expiry/reset, per-peer isolation, successful-handshake reset, snapshot non-sensitivity, in-flight deduplication, cooldown blocking of repeated recoveries, limit enforcement, and manual reset unblock.
-
----
-
-### O-4: X3DH tie-break can be abused to force session replacement
-
-| Field | Value |
-|-------|-------|
-| **Severity** | Medium |
-| **Status** | Open |
-| **Files** | `frontend/js/app.js:1040-1065` |
-
-#### Description
-
-The X3DH tie-break logic compares `localSessionId < data.sessionId` lexicographically. If the remote session ID is lexicographically larger, the local peer calls `closeSession(from)` and accepts the attacker's `x3dh_init`, replacing the established session.
-
-An attacker can choose a session ID that is lexicographically larger than the victim's (UUIDs are random, but an attacker can generate UUIDs until they find one that compares greater).
-
-#### Attack scenario
-
-1. Victim has an established session with session ID `aaa...`.
-2. Attacker sends `x3dh_init` with session ID `zzz...`.
-3. Tie-break: `local < remote` is true, so victim calls `closeSession()` and accepts attacker's session.
-4. Victim's working session is destroyed; attacker controls the new session context.
-
-#### Note
-
-This was partially mitigated in the X3DH session replacement fix (`establishedSessions` protection prevents replacement when a session is already established), but the tie-break logic itself remains theoretically abusable in edge cases where `establishedSessions` tracking doesn't apply.
-
-#### Recommended fix
-
-Reject `x3dh_init` messages that arrive when an established session already exists, regardless of session ID comparison. Only allow session replacement during the initial handshake window, not after establishment.
 
 ---
 
@@ -409,7 +412,7 @@ The Double Ratchet AEAD additional data covered only WebSocket header fields (ep
 | T-2 | Implement O-1 (skipped-keys cap) | Complete |
 | T-3 | Implement O-2 (WebSocket rate limiting) | Complete |
 | T-4 | Implement O-3 (recovery cooldown) | Complete |
-| T-5 | Implement O-4 (tie-break hardening) | Open |
+| T-5 | Implement O-4 (tie-break hardening) | Complete |
 | T-6 | Implement O-5 (persisted state integrity) | Open |
 | T-7 | Implement O-6 (generic error messages) | Complete |
 | T-8 | Add skipped-key availability and exhaustion threat to `datathreat.md` | Complete (T-26) |
@@ -421,9 +424,10 @@ The Double Ratchet AEAD additional data covered only WebSocket header fields (ep
 | File | Role |
 |------|------|
 | `protocol/double_ratchet.js` | Double Ratchet encrypt/decrypt - **F-1, O-1, O-6 fixed; F-5 fixed** |
-| `frontend/js/app.js` | WebSocket message handling - **F-2, O-2 and O-3 fixed**, O-4 open; **F-4, F-5 fixed** |
+| `frontend/js/app.js` | WebSocket message handling - **F-2, O-2, O-3 and O-4 fixed**; **F-4, F-5 fixed** |
 | `protocol/signal_protocol.js` | Protocol coordinator - **F-3, F-4 fixed**; version 2 counters/AAD and version 4 session loading |
 | `backend/server.js` | REST API and WebSocket server - **F-4 fixed** |
 | `tests/decrypt_failure_resilience.test.js` | Decrypt failure and out-of-order delivery regressions |
 | `tests/x3dh_opk_consumption.test.js` | Rate limiting and OPK consumption tests |
 | `tests/error_exposure.test.js` | Error exposure tests for F-3, F-4, F-5 |
+| `tests/x3dh_session_replacement.test.js` | X3DH session replacement / tie-break regressions (issue #21 / O-4) |

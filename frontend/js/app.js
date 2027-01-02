@@ -89,7 +89,6 @@ const pendingEncryptedMessages = new Map();
 const pendingX3dhHandshakes = new Map();
 const pendingManualSessionResets = new Set();
 const sessionRecoveryRequests = new Map();
-const outgoingSessionIds = new Map();
 // Peers whose pending (pre-session) messages are being replayed after a
 // handshake completes. Replays of already-accepted frames are exempt from
 // rate limiting so normal delivery is not broken by the window that bounded
@@ -758,10 +757,6 @@ function saveContactName(usid, name) {
 // Signal Protocol instance — created once, persists across the session
 const signalProtocol = new SignalProtocol();
 
-// Peers whose X3DH handshake has completed and a valid session exists.
-// These sessions are never overwritten by a stale or duplicate x3dh_init.
-const establishedSessions = new Set();
-
 // Safety Numbers — identity key for verification
 let myIdentityPublicKeyHex = null; // legacy placeholder (unused; safety numbers use SignalProtocol X25519 key)
 let myHashedUsid = null; // SHA-256(myUsid) — cached so we don't recompute
@@ -901,28 +896,67 @@ function connectWS() {
   };
 }
 
-function newSessionId() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+// >>> X3DH incoming-init decision (testable)
+// >>> issue #21 / O-4: X3DH session replacement tie-break
+//
+// Pure decision about how to handle an incoming x3dh_init given the local
+// session state. Extracted here (no DOM, no crypto beyond byte comparison) so
+// it can be unit-tested directly from tests/ instead of being copied in.
+//
+// Session states, persisted with each session:
+//   pending  — we sent an x3dh_init and have received nothing valid.
+//   confirmed — we accepted the peer's init or successfully decrypted from them.
+//
+// Policy:
+//   * An incoming init never replaces a confirmed session; only a manual reset
+//     (closeSession / "Reset secure session") can clear a session.
+//   * If our session is pending, the init from the lower identity public key
+//     (byte order) wins. SessionId tie-breaking and the 10 second timer are
+//     removed: the comparison is deterministic and symmetric, so both peers
+//     reach the same winner and converge on a single session.
+//   * With no local session, we accept the peer's init.
+//
+// @param {{hasSession: boolean, isConfirmed: boolean,
+//          myIdentityPublic: Uint8Array|null,
+//          theirIdentityPublic: Uint8Array|null}} state
+// @returns {{action: "accept" | "ignore" | "replace", reason: string}}
+function compareUint8Arrays(a, b) {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) { if (a[i] !== b[i]) return a[i] - b[i]; }
+  return a.length - b.length;
 }
+
+function decideX3dhInit({ hasSession, isConfirmed, myIdentityPublic, theirIdentityPublic }) {
+  if (isConfirmed) {
+    // Confirmed sessions are never overwritten by a stale, duplicate or new init.
+    return { action: "ignore", reason: "confirmed-session" };
+  }
+  if (hasSession) {
+    // Pending session: tie-break by identity public key (byte order). Lower wins.
+    if (myIdentityPublic != null && theirIdentityPublic != null &&
+        myIdentityPublic.length === 32 && theirIdentityPublic.length === 32) {
+      const cmp = compareUint8Arrays(myIdentityPublic, theirIdentityPublic);
+      if (cmp < 0) {
+        // Our identity key is lower: we win, keep our pending session.
+        return { action: "ignore", reason: "won-tie-break" };
+      }
+      // Their identity key is lower: they win, we replace our pending session.
+      return { action: "replace", reason: "lost-tie-break" };
+    }
+    // Cannot compare keys (missing or malformed): do not replace on a malformed init.
+    return { action: "ignore", reason: "uncomparable-keys" };
+  }
+  // No local session: accept the peer's init.
+  return { action: "accept", reason: "no-local-session" };
+}
+// <<< X3DH incoming-init decision
 
 async function startX3dhSession(peerUsid) {
   if (signalProtocol.hasSession(peerUsid)) return true;
   const initMsg = await signalProtocol.openSession(peerUsid);
   if (!initMsg || !ws || ws.readyState !== WebSocket.OPEN) return false;
 
-  const sessionId = newSessionId();
-  outgoingSessionIds.set(peerUsid, sessionId);
-  // Retain the ID only while a competing simultaneous init could arrive.
-  setTimeout(() => {
-    if (outgoingSessionIds.get(peerUsid) === sessionId) {
-      outgoingSessionIds.delete(peerUsid);
-    }
-  }, 10000);
-
   initMsg.to = peerUsid;
-  initMsg.sessionId = sessionId;
   ws.send(JSON.stringify(initMsg));
   return true;
 }
@@ -943,8 +977,6 @@ async function resetSecureSession(peerUsid = currentChatUsid) {
     if (!window.confirm("Clear this local secure session? The other person must clear theirs too before either of you starts a new session.")) return;
     try {
       await signalProtocol.closeSession(peerUsid);
-      establishedSessions.delete(peerUsid);
-      outgoingSessionIds.delete(peerUsid);
       pendingManualSessionResets.add(peerUsid);
       showSnackbar("Local session cleared. Ask the other person to clear theirs; then either person can start a new session.", "info");
     } catch (error) {
@@ -973,13 +1005,34 @@ async function resetSecureSession(peerUsid = currentChatUsid) {
   }
 }
 
-function markSessionEstablished(peerUsid) {
-  outgoingSessionIds.delete(peerUsid);
+function markSessionConfirmed(peerUsid) {
   pendingManualSessionResets.delete(peerUsid);
-  establishedSessions.add(peerUsid);
-  // A successful handshake means recovery is no longer needed for this peer;
-  // reset the attempt counter so legitimate recovery remains available later.
+  // Confirmed state lives in the protocol (set on acceptSession / decrypt
+  // success); this mirrors it for recovery throttling and UI bookkeeping.
   resetRecoveryAttempts(peerUsid);
+}
+
+/**
+ * Re-encrypt and resend messages we sent on a discarded session after the
+ * peer wins a simultaneous-init tie-break and replaces our pending session.
+ * The peer cannot decrypt ciphertext from the old session, so those messages
+ * are re-encrypted on the new session and resent. History entries are updated
+ * in place (same message id) so nothing appears twice in the UI.
+ * @param {string} peerUsid
+ */
+async function resendMessagesOnNewSession(peerUsid) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const hist = messageHistory[peerUsid] || [];
+  for (const msg of hist) {
+    if (msg.from !== "me") continue;
+    try {
+      const encrypted = await signalProtocol.encrypt(peerUsid, msg.content);
+      ws.send(JSON.stringify({ type: "message", to: peerUsid, encrypted }));
+    } catch (e) {
+      const code = e && e.code ? e.code : "UNKNOWN";
+      console.warn(`[E2EE] Failed to resend message ${msg.id} to ${String(peerUsid).substring(0, 8)} (${code})`);
+    }
+  }
 }
 
 // ─────────────────────────────────────────
@@ -995,7 +1048,7 @@ function markSessionEstablished(peerUsid) {
 // per-peer counter within a fixed window; a cooldown separates attempts. Once
 // the limit is reached, automatic recovery is suppressed until the user
 // manually refreshes the session (e.g. the "Reset secure session" button).
-// A successful handshake (markSessionEstablished) resets the counter so
+// A successful handshake (markSessionConfirmed) resets the counter so
 // legitimate recovery remains available when genuinely needed.
 //
 // Suppressed recoveries are logged with only a truncated peer prefix and the
@@ -1296,54 +1349,58 @@ async function handleWSMessage(data) {
         break;
       }
 
-      const localSessionId = outgoingSessionIds.get(from);
+      const hasSession = signalProtocol.hasSession(from);
+      const isConfirmed = hasSession && signalProtocol.isSessionConfirmed(from);
+      const theirIdentityPublic = data.senderIdentityPublic
+        ? signalProtocol.crypto.base64ToBuffer(data.senderIdentityPublic)
+        : null;
 
-      // We already have a valid local session (established handshake, restored
-      // from IndexedDB, or locally initiated). Protect it from stale or
-      // duplicate x3dh_init frames unless we are actively competing in a
-      // simultaneous-initialization tie-break.
-      const hasLocalSession = establishedSessions.has(from) || signalProtocol.hasSession(from);
-      const hasLocalId = typeof localSessionId === "string" && localSessionId.length > 0;
-      const hasRemoteId = typeof data.sessionId === "string" && data.sessionId.length > 0;
+      // Issue #21 / O-4: decide once, deterministically and symmetrically.
+      const decision = decideX3dhInit({
+        hasSession,
+        isConfirmed,
+        myIdentityPublic: signalProtocol.identity?.identityPublicBytes ?? null,
+        theirIdentityPublic,
+      });
 
-      if (hasLocalSession) {
-        if (hasLocalId && hasRemoteId && localSessionId < data.sessionId) {
-          // Won the simultaneous-init tie-break: keep the local session and
-          // ignore the peer's competing init.
-          console.log(`[E2EE] Keeping local X3DH session with ${from.substring(0, 12)} (won tie-break)`);
-          markSessionEstablished(from);
-          break;
-        }
-        if (hasLocalId && hasRemoteId) {
-          // Lost the tie-break: replace the local session with the peer's
-          // init so both peers converge on a single session.
-          console.log(`[E2EE] Replacing local X3DH session with ${from.substring(0, 12)} (lost tie-break)`);
-        } else {
-          // No competing remote session ID (missing or malformed): do not
-          // destroy valid local state for a stale or duplicate init.
-          console.log(`[E2EE] Ignoring stale x3dh_init from ${from.substring(0, 12)} (local session preserved)`);
-          markSessionEstablished(from);
-          break;
-        }
+      if (decision.action === "ignore") {
+        console.log(
+          `[E2EE] Ignoring x3dh_init from ${String(from).substring(0, 12)}… (${decision.reason})`,
+        );
+        break;
       }
 
-      // No usable local session, or we lost the tie-break: accept the peer's
-      // X3DH init to establish (or re-establish) a converged session.
       const handshake = (async () => {
-        // Keep the existing local session intact if acceptSession fails.
-        const result = await signalProtocol.acceptSession(from, data);
-        if (result && result.status === "existing") {
-          // acceptSession kept its local session; do not count this as a
-          // replacement, and consider the session established.
-          return;
+        if (decision.action === "replace") {
+          // Lost the tie-break: replace our pending session with the peer's
+          // init so both peers converge on a single session. The replacement is
+          // derived and persisted before the old session is discarded; any
+          // failure leaves the old session unchanged.
+          await signalProtocol.replaceSession(from, data);
+          console.log(`[E2EE] Replaced local X3DH session with ${String(from).substring(0, 12)} (lost tie-break)`);
+        } else {
+          // No usable local session: accept the peer's X3DH init to establish
+          // (or re-establish) a converged session.
+          const result = await signalProtocol.acceptSession(from, data);
+          if (!result || result.status !== "accepted") {
+            return;
+          }
         }
+        markSessionConfirmed(from);
       })();
       pendingX3dhHandshakes.set(from, handshake);
 
       try {
         await handshake;
-        markSessionEstablished(from);
-        console.log(`[E2EE] Session accepted from ${from.substring(0, 12)}`);
+        console.log(`[E2EE] Session accepted from ${String(from).substring(0, 12)}`);
+
+        // If we lost the tie-break and replaced our pending session, messages we
+        // sent on the discarded session were encrypted under a key the peer
+        // cannot decrypt. Re-encrypt and resend them on the new session. Existing
+        // history entries are updated in place, so nothing appears twice in the UI.
+        if (decision.action === "replace") {
+          await resendMessagesOnNewSession(from);
+        }
 
         // Decrypt messages that arrived while the asynchronous X3DH setup ran.
         // Replays of already-accepted frames are exempt from rate limiting so
@@ -1360,7 +1417,7 @@ async function handleWSMessage(data) {
         }
       } catch (e) {
         const code = e && e.code ? e.code : "UNKNOWN";
-        console.warn(`[E2EE] acceptSession failed (${code})`);
+        console.warn(`[E2EE] x3dh_init handshake failed (${code})`);
       } finally {
         pendingX3dhHandshakes.delete(from);
       }
