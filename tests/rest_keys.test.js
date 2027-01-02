@@ -326,8 +326,8 @@ test("REST key-management routes", async (t) => {
     });
 
     assert.equal(res.status, 200);
-    assert.equal(res.json.opk.id, 1);
-    assert.equal(res.json.bundle.preKeys.length, 1);
+    assert.equal(res.json.opk, undefined, "OPK should not be consumed on fetch");
+    assert.equal(res.json.bundle.preKeys.length, 2, "All OPKs should still be present");
 
     await h.waitFor(async () => {
       const row = await h.sql.get(
@@ -336,11 +336,11 @@ test("REST key-management routes", async (t) => {
         [bob.hashedUsid],
       );
 
-      return JSON.parse(row.bundle).preKeys.length === 1;
-    }, { description: "OPK consumption to persist in database" });
+      return JSON.parse(row.bundle).preKeys.length === 2;
+    }, { description: "OPK state unchanged after GET /keys/:hashedUsid" });
   });
 
-  await t.test("concurrent key fetches receive distinct one-time pre-keys", async () => {
+  await t.test("concurrent key fetches receive same OPKs (no consumption)", async () => {
     const bundle = {
       identityKey: "opk-concurrent-identity",
       preKeys: [
@@ -362,7 +362,11 @@ test("REST key-management routes", async (t) => {
 
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
-    assert.deepEqual(new Set([first.json.opk.id, second.json.opk.id]), new Set([11, 12]));
+    // Both fetches should return the same OPKs since OPKs are not consumed on fetch
+    assert.deepEqual(first.json.opk, second.json.opk);
+    assert.deepEqual(first.json.bundle.preKeys, second.json.bundle.preKeys);
+    assert.equal(first.json.opk, undefined, "No OPK should be consumed on fetch");
+    assert.equal(first.json.bundle.preKeys.length, 2, "All OPKs should still be present");
   });
 
   await t.test("key upload and replenish share the rate limit", async () => {

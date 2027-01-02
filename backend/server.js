@@ -181,6 +181,15 @@ const uploadLimiter = rateLimit({
   validate: { trustProxy: false, xForwardedForHeader: false },
 });
 
+const keyFetchLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: "Too many key fetch requests from this IP, please try again later" },
+  validate: { trustProxy: false, xForwardedForHeader: false },
+});
+
 // Routes
 app.post("/signup", signupLimiter, async (req, res) => {
   const { name, email, publicKey, password } = req.body;
@@ -827,8 +836,9 @@ app.post("/keys/replenish", authenticate, uploadLimiter, (req, res) => {
   });
 });
 
-// GET /keys/:hashedUsid - fetch a peer's public key bundle (and dispense one OPK if available)
-app.get("/keys/:hashedUsid", authenticate, (req, res) => {
+// GET /keys/:hashedUsid - fetch a peer's public key bundle (OPK consumption happens
+// only when acceptSession succeeds, not on fetch)
+app.get("/keys/:hashedUsid", authenticate, keyFetchLimiter, (req, res) => {
   const rawParam = req.params.hashedUsid || "";
   const clean = rawParam.trim().toLowerCase().replace(/^0x/, "");
   const candidates = [...new Set([clean, hashUSID(clean)])];
@@ -841,20 +851,9 @@ app.get("/keys/:hashedUsid", authenticate, (req, res) => {
         if (!row) return resolve({ missing: true });
         try {
           const bundle = JSON.parse(row.bundle);
-          let opk = null;
-          if (Array.isArray(bundle.preKeys) && bundle.preKeys.length > 0) {
-            opk = bundle.preKeys.shift();
-            const now = Date.now();
-            return keyDb.run(
-              "UPDATE key_bundles SET bundle = ?, updated_at = ? WHERE hashed_usid = ?",
-              [JSON.stringify(bundle), now, row.hashed_usid],
-              (updateErr) => {
-                if (updateErr) return reject(updateErr);
-                resolve({ bundle, opk });
-              }
-            );
-          }
-          resolve({ bundle, opk });
+          // Return OPKs but do NOT consume them here. OPKs are consumed only
+          // when acceptSession succeeds, not on fetch.
+          resolve({ bundle });
         } catch (parseErr) {
           reject(parseErr);
         }
