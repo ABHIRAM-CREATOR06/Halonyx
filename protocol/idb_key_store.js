@@ -204,16 +204,16 @@ class IDBKeyStore {
     return this._get('identity', this._accountKey('opkState'));
   }
 
-  async saveSession(peerId, ratchetState) {
+  async saveSession(peerId, ratchetState, status = "pending") {
     const key = this._sessionKey(peerId);
     await this._write('sessions', (tx) => {
-      tx.objectStore('sessions').put({ peerId: key, remotePeerId: peerId, ownerUserId: this.userId, ratchetState });
+      tx.objectStore('sessions').put({ peerId: key, remotePeerId: peerId, ownerUserId: this.userId, ratchetState, status });
     });
   }
 
   async loadSession(peerId) {
     const record = await this._get('sessions', this._sessionKey(peerId));
-    return record ? { peerId, ratchetState: record.ratchetState } : null;
+    return record ? { peerId, ratchetState: record.ratchetState, status: record.status } : null;
   }
 
   async deleteSession(peerId) {
@@ -224,7 +224,7 @@ class IDBKeyStore {
     const sessions = await this._getAll('sessions');
     return sessions
       .filter((session) => session.ownerUserId === this.userId && typeof session.remotePeerId === 'string')
-      .map(({ remotePeerId, ratchetState }) => ({ peerId: remotePeerId, ratchetState }));
+      .map(({ remotePeerId, ratchetState, status }) => ({ peerId: remotePeerId, ratchetState, status }));
   }
 
   async clearAll() {

@@ -37,7 +37,11 @@ class SignalProtocol {
 
     this.identity     = null;
     this.sessions     = new Map(); // peerId → DoubleRatchet instance
-    this._sessionMeta = new Map(); // peerId → { peerIdentityPublicBytes }
+    this._sessionMeta = new Map(); // peerId → { peerIdentityPublicBytes, peerSigningPublicBytes } (pinned; survives reset)
+    this._sessionStatus = new Map(); // peerId → "pending" | "confirmed", persisted with the session
+    // Accepted ephemeral public keys per peer, retained so a replayed x3dh_init
+    // (same ephemeral key) is ignored, also after a manual reset.
+    this._acceptedEphemerals = new Map(); // peerId → Set of base64 ephemeral public keys
     this.userId   = null;
     this.token    = null;
     this._ready   = false;
@@ -221,15 +225,19 @@ class SignalProtocol {
       console.warn('[Signal] Key bundle upload error during init:', uploadErr);
     }
 
-    // Restore any persisted sessions
+    // Restore any persisted sessions. A restored session defaults to "pending"
+    // (we sent an init and have not yet confirmed) unless it was persisted as
+    // confirmed, so a confirmed session survives reload and is never replaced
+    // by a stale or duplicate x3dh_init.
     const savedSessions = await this.idb.loadAllSessions();
-    for (const { peerId, ratchetState } of savedSessions) {
+    for (const { peerId, ratchetState, status } of savedSessions) {
       try {
         this._validateRatchetState(ratchetState);
         const dr = new DoubleRatchet(this.crypto);
         dr.restoreState(ratchetState);
         this.sessions.set(peerId, dr);
-        console.log(`[Signal] Restored session with ${peerId.substring(0, 12)}…`);
+        this._sessionStatus.set(peerId, status || "pending");
+        console.log(`[Signal] Restored session with ${peerId.substring(0, 12)}… (${this._sessionStatus.get(peerId)})`);
       } catch (error) {
         // Old state has no counters or skipped-key cache and cannot safely resume.
         await this.idb.deleteSession(peerId);
@@ -390,9 +398,12 @@ class SignalProtocol {
     );
     this.sessions.set(peerUsid, dr);
     this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: peerBundle.identityPublicBytes, peerSigningPublicBytes: peerBundle.signingPublicBytes });
-    await this.idb.saveSession(peerUsid, dr.getState());
+    // A locally initiated session is pending until the peer's init is accepted or
+    // a message from them is successfully decrypted.
+    this._sessionStatus.set(peerUsid, "pending");
+    await this.idb.saveSession(peerUsid, dr.getState(), "pending");
 
-    console.log(`[Signal] Session opened with ${peerUsid.substring(0,12)}… (${usedOpk ? '4-DH' : '3-DH fallback'})`);
+    console.log(`[Signal] Session opened with ${peerUsid.substring(0,12)}… (${usedOpk ? '4-DH' : '3-DH fallback'}, pending)`);
 
     // Return the X3DH initial message payload (sent over WS so peer can respond)
     return {
@@ -408,24 +419,18 @@ class SignalProtocol {
   }
 
   /**
-   * Process an incoming X3DH init message (responder path).
-   * Creates a session and saves it to IDB.
+   * Validate and derive a responder session from an x3dh_init without installing
+   * it. Throws X3DH_Error on any validation or derivation failure, so the caller
+   * can derive+persist a replacement before discarding an existing session.
    *
-   * @param {string} peerUsid
-   * @param {Object} msg   the x3dh_init payload received over WS
+   * @returns {Object} { dr, meta, opkIdx, myOpkPrivate, opkState, theirEphemeralPublicBytes }
    */
-  async acceptSession(peerUsid, msg) {
-    // If a session already exists, keep it and report status instead of
-    // silently returning. The caller decides whether to replace.
-    if (this.sessions.has(peerUsid)) {
-      return { status: "existing", peerUsid };
-    }
-
+  async _prepareResponderSession(peerUsid, msg) {
     // Key pinning: reject if peer's identity or signing key changed since last session
     const prevMeta = this._sessionMeta.get(peerUsid);
+    const theirIdentityPublicBytes = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
+    const theirSigningPublic = this.crypto.base64ToBuffer(msg.senderSigningPublic);
     if (prevMeta) {
-      const theirIdentityPublicBytes = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
-      const theirSigningPublic = this.crypto.base64ToBuffer(msg.senderSigningPublic);
       if (!this.crypto.constantTimeEquals(prevMeta.peerIdentityPublicBytes, theirIdentityPublicBytes)) {
         throw new X3DH_Error('X3DH_BAD_IDENTITY', 'Peer identity key changed since last session; rejecting');
       }
@@ -434,13 +439,11 @@ class SignalProtocol {
       }
     }
 
-    const theirIdentityPublicBytes  = this.crypto.base64ToBuffer(msg.senderIdentityPublic);
     const theirEphemeralPublicBytes = this.crypto.base64ToBuffer(msg.ephemeralPublic);
 
     // Verify their signed pre-key before using it
     const theirSpkPublicBytes = this.crypto.base64ToBuffer(msg.senderSpkPublic);
-    const theirSpkSignature   = this.crypto.base64ToBuffer(msg.senderSpkSignature);
-    const theirSigningPublic  = this.crypto.base64ToBuffer(msg.senderSigningPublic);
+    const theirSpkSignature = this.crypto.base64ToBuffer(msg.senderSpkSignature);
     const valid = await this.crypto.verifyEd25519(theirSpkPublicBytes, theirSpkSignature, theirSigningPublic);
     if (!valid) throw new X3DH_Error('X3DH_BAD_SIGNATURE', 'Peer SPK signature invalid — rejecting session');
 
@@ -488,20 +491,126 @@ class SignalProtocol {
       theirIdentityPublicBytes,
       theirSigningPublic,
     );
-    this.sessions.set(peerUsid, dr);
-    this._sessionMeta.set(peerUsid, { peerIdentityPublicBytes: theirIdentityPublicBytes, peerSigningPublicBytes: theirSigningPublic });
-    await this.idb.saveSession(peerUsid, dr.getState());
 
-    if (opkIdx !== -1) {
-      opkState.keys.splice(opkIdx, 1);
-      opkState.count = opkState.keys.length;
-      await this.idb.saveOpkState(opkState);
+    return {
+      dr,
+      meta: { peerIdentityPublicBytes: theirIdentityPublicBytes, peerSigningPublicBytes: theirSigningPublic },
+      opkIdx,
+      myOpkPrivate,
+      opkState,
+      theirEphemeralPublicBytes,
+    };
+  }
+
+  /**
+   * Process an incoming X3DH init message (responder path).
+   * Creates a session and saves it to IDB.
+   *
+   * An existing session (pending or confirmed) is never replaced: the status is
+   * reported as "existing" and the caller decides. A repeat of an already
+   * accepted ephemeral key is also ignored (also after a manual reset).
+   *
+   * @param {string} peerUsid
+   * @param {Object} msg   the x3dh_init payload received over WS
+   */
+  async acceptSession(peerUsid, msg) {
+    // If a session already exists, keep it and report status instead of
+    // silently returning. The caller decides whether to replace.
+    if (this.sessions.has(peerUsid)) {
+      return { status: "existing", peerUsid };
+    }
+
+    // Ignore repeats of an ephemeral key we already accepted. Accepted
+    // ephemeral keys are retained across a manual reset, so a replayed init
+    // cannot resurrect a session the user reset.
+    const theirEphemeralPublic = msg?.ephemeralPublic;
+    if (theirEphemeralPublic && this._isAcceptedEphemeral(peerUsid, theirEphemeralPublic)) {
+      return { status: "existing", peerUsid };
+    }
+
+    const pkg = await this._prepareResponderSession(peerUsid, msg);
+
+    this.sessions.set(peerUsid, pkg.dr);
+    this._sessionMeta.set(peerUsid, pkg.meta);
+    this._sessionStatus.set(peerUsid, "confirmed");
+    await this.idb.saveSession(peerUsid, pkg.dr.getState(), "confirmed");
+    this._recordAcceptedEphemeral(peerUsid, msg.ephemeralPublic);
+
+    if (pkg.opkIdx !== -1) {
+      pkg.opkState.keys.splice(pkg.opkIdx, 1);
+      pkg.opkState.count = pkg.opkState.keys.length;
+      await this.idb.saveOpkState(pkg.opkState);
       this.replenishPreKeysIfNecessary();
     }
 
-    console.log(`[Signal] Accepted session from ${peerUsid.substring(0,12)}… (${myOpkPrivate ? '4-DH' : '3-DH fallback'})`);
+    console.log(`[Signal] Accepted session from ${peerUsid.substring(0,12)}… (${pkg.myOpkPrivate ? '4-DH' : '3-DH fallback'})`);
 
     return { status: "accepted", peerUsid };
+  }
+
+  /**
+   * Replace a pending session with the peer's x3dh_init (tie-break loser).
+   *
+   * The replacement is derived and persisted before the old session is
+   * discarded, so any failure leaves the old session unchanged. A confirmed
+   * session is never replaced; only a manual reset (closeSession) can clear it.
+   *
+   * @param {string} peerUsid
+   * @param {Object} msg   the x3dh_init payload received over WS
+   */
+  async replaceSession(peerUsid, msg) {
+    const status = this._sessionStatus.get(peerUsid);
+    if (status === "confirmed") {
+      throw new X3DH_Error('X3DH_SESSION_CONFIRMED', 'Confirmed session cannot be replaced by an incoming init');
+    }
+    if (!this.sessions.has(peerUsid)) {
+      throw new X3DH_Error('X3DH_NO_SESSION', 'No pending session to replace');
+    }
+
+    // A replay of an already-accepted ephemeral key is ignored even mid-reset.
+    const theirEphemeralPublic = msg?.ephemeralPublic;
+    if (theirEphemeralPublic && this._isAcceptedEphemeral(peerUsid, theirEphemeralPublic)) {
+      return { status: "existing", peerUsid };
+    }
+
+    // Derive the replacement fully before touching the old session. Any throw
+    // here leaves the old session completely unchanged.
+    const pkg = await this._prepareResponderSession(peerUsid, msg);
+
+    // Persist the replacement before discarding the old session.
+    await this.idb.saveSession(peerUsid, pkg.dr.getState(), "confirmed");
+
+    // Only now discard the old session and install the replacement.
+    this.sessions.set(peerUsid, pkg.dr);
+    this._sessionMeta.set(peerUsid, pkg.meta);
+    this._sessionStatus.set(peerUsid, "confirmed");
+    this._recordAcceptedEphemeral(peerUsid, msg.ephemeralPublic);
+
+    if (pkg.opkIdx !== -1) {
+      pkg.opkState.keys.splice(pkg.opkIdx, 1);
+      pkg.opkState.count = pkg.opkState.keys.length;
+      await this.idb.saveOpkState(pkg.opkState);
+      this.replenishPreKeysIfNecessary();
+    }
+
+    console.log(`[Signal] Replaced pending session with peer's X3DH init for ${peerUsid.substring(0,12)}… (${pkg.myOpkPrivate ? '4-DH' : '3-DH fallback'})`);
+
+    return { status: "accepted", peerUsid };
+  }
+
+  _isAcceptedEphemeral(peerUsid, ephemeralPublicBase64) {
+    const set = this._acceptedEphemerals.get(peerUsid);
+    return !!set && set.has(ephemeralPublicBase64);
+  }
+
+  _recordAcceptedEphemeral(peerUsid, ephemeralPublicBase64) {
+    if (!ephemeralPublicBase64) return;
+    let set = this._acceptedEphemerals.get(peerUsid);
+    if (!set) {
+      set = new Set();
+      this._acceptedEphemerals.set(peerUsid, set);
+    }
+    set.add(ephemeralPublicBase64);
   }
 
   // ── Encrypt / Decrypt ─────────────────────────────────────────────────────
@@ -518,7 +627,7 @@ class SignalProtocol {
 
     // Persist updated ratchet state after every encrypt (only if account is bound)
     if (this.idb.userId) {
-      await this.idb.saveSession(peerUsid, dr.getState());
+      await this.idb.saveSession(peerUsid, dr.getState(), this._sessionStatus.get(peerUsid) || "pending");
     }
 
     // Encode for wire transmission
@@ -562,9 +671,12 @@ class SignalProtocol {
 
     const plaintext = await dr.decrypt(msg);
 
+    // Successfully decrypting a message from the peer confirms the session.
+    this._sessionStatus.set(peerUsid, "confirmed");
+
     // Persist updated ratchet state after every decrypt (only if account is bound)
     if (this.idb.userId) {
-      await this.idb.saveSession(peerUsid, dr.getState());
+      await this.idb.saveSession(peerUsid, dr.getState(), "confirmed");
     }
 
     return plaintext;
@@ -572,6 +684,18 @@ class SignalProtocol {
 
   hasSession(peerUsid) {
     return this.sessions.has(peerUsid);
+  }
+
+  getSessionStatus(peerUsid) {
+    return this._sessionStatus.get(peerUsid);
+  }
+
+  isSessionConfirmed(peerUsid) {
+    return this._sessionStatus.get(peerUsid) === "confirmed";
+  }
+
+  isSessionPending(peerUsid) {
+    return this._sessionStatus.get(peerUsid) === "pending";
   }
 
   isAwaitingFirstMessage(peerUsid) {
@@ -659,13 +783,18 @@ class SignalProtocol {
 
   async closeSession(peerUsid) {
     this.sessions.delete(peerUsid);
-    this._sessionMeta.delete(peerUsid);
+    this._sessionStatus.delete(peerUsid);
+    // A reset keeps the pinned identity and signing keys; accepting changed
+    // keys is a separate, explicit user action.
     await this.idb.deleteSession(peerUsid);
   }
 
   /** Explicit local-data deletion for the currently initialized account. */
   async clear() {
     this.sessions.clear();
+    this._sessionMeta.clear();
+    this._sessionStatus.clear();
+    this._acceptedEphemerals.clear();
     this.identity = null;
     this._ready   = false;
     await this.idb.clearAll();
