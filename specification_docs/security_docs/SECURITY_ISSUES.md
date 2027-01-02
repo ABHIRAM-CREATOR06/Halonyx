@@ -124,6 +124,7 @@ Removed the automatic `closeSession()` / `recoverSession()` call. Invalid messag
 |-------|-------|
 | **Severity** | Medium |
 | **Status** | Fixed |
+| **Commit** | `5c43c61 fix(x3dh): identity-key tie-break for session replacement (#21)` |
 | **Files** | `frontend/js/app.js`, `protocol/signal_protocol.js`, `protocol/idb_key_store.js`, `tests/x3dh_session_replacement.test.js` |
 
 #### Description
